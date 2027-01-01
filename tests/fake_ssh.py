@@ -197,6 +197,23 @@ def _remote_home_for(target, host):
     return os.environ.get("FAKE_REMOTE_HOME") or os.path.expanduser("~")
 
 
+def _remote_env(remote_home):
+    """Approximate a real sshd environment: only basic vars and test plumbing.
+
+    Arbitrary local variables (for example an application secret or a FORWARD_ME
+    marker) are not inherited by the "remote" command, just as with real SSH.
+    """
+    env = {}
+    for key in ("PATH", "LANG", "LC_ALL", "TMPDIR", "TERM", "USER", "LOGNAME", "SHELL", "TZ"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    for key, value in os.environ.items():
+        if key.startswith("FAKE_"):
+            env[key] = value
+    env["HOME"] = remote_home
+    return env
+
+
 def main(argv):
     config_only, tty, target, rest = _parse(argv)
     if target is None:
@@ -227,24 +244,21 @@ def main(argv):
         data = sys.stdin.buffer.read()
         _log({"kind": "script", "argv": argv, "target": target, "tty": tty,
               "script": data.decode("utf-8", "replace")})
-        env = os.environ.copy()
-        env["HOME"] = remote_home
+        env = _remote_env(remote_home)
         bash = "/bin/bash" if os.path.exists("/bin/bash") else (shutil.which("bash") or "bash")
         proc = subprocess.run([bash, "-s"], input=data, cwd=remote_home, env=env)
         return proc.returncode
     if first.startswith("git-upload-pack") or first.startswith("git-receive-pack"):
         command = " ".join(rest)
         _log({"kind": "git", "argv": argv, "target": target, "command": command, "tty": tty})
-        env = os.environ.copy()
-        env["HOME"] = remote_home
+        env = _remote_env(remote_home)
         proc = subprocess.run(["/bin/sh", "-c", command], cwd=remote_home, env=env)
         return proc.returncode
     if first.startswith("tmux "):
         _log({"kind": "attach", "argv": argv, "target": target, "command": first, "tty": tty})
         return 0
     _log({"kind": "other", "argv": argv, "target": target, "command": " ".join(rest), "tty": tty})
-    env = os.environ.copy()
-    env["HOME"] = remote_home
+    env = _remote_env(remote_home)
     proc = subprocess.run(["/bin/sh", "-c", " ".join(rest)] if rest else ["true"], cwd=remote_home, env=env)
     return proc.returncode
 

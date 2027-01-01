@@ -35,16 +35,22 @@ class TestCLISurface(RemotreeTest):
     def test_help_version_and_usage_errors(self):
         result = self.h.run("--help")
         self.assertEqual(result.returncode, 0)
-        for verb in ("setup", "status", "open", "enter", "run", "send", "bring", "close", "cleanup"):
+        for verb in ("setup", "status", "open", "enter", "run", "exec", "send", "bring", "close", "cleanup"):
             self.assertIn(verb, result.stdout)
         self.assertIn("--version", result.stdout)
         version = self.h.run("--version")
         self.assertEqual(version.returncode, 0)
-        self.assertEqual(version.stdout.strip(), "remotree 0.1.0")
+        self.assertEqual(version.stdout.strip(), "remotree 0.2.0")
         self.assertIn("--apply", self.h.run("setup", "--help").stdout)
         self.assertIn("--json", self.h.run("status", "--help").stdout)
         self.assertIn("--from", self.h.run("open", "--help").stdout)
         self.assertIn("--timeout", self.h.run("run", "--help").stdout)
+        exec_help = self.h.run("exec", "--help").stdout
+        self.assertIn("--all", exec_help)
+        self.assertIn("--local", exec_help)
+        self.assertIn("--timeout", exec_help)
+        self.assertIn("--env", exec_help)
+        self.assertIn("--fallback-local", exec_help)
         self.assertIn("--remove-repo", self.h.run("cleanup", "--help").stdout)
         self.assertIn("--discard-dirty", self.h.run("cleanup", "--help").stdout)
         # --json only on status; --apply only on setup/cleanup
@@ -1115,7 +1121,7 @@ class TestStatus(RemotreeTest):
                     "selected", "remote", "warnings"):
             self.assertIn(key, doc)
         self.assertTrue(doc["ok"])
-        self.assertEqual((doc["command"], doc["version"]), ("status", "0.1.0"))
+        self.assertEqual((doc["command"], doc["version"]), ("status", "0.2.0"))
         self.assertEqual((doc["machine"], doc["selected"]), ("dev-1", "active"))
         self.assertEqual(doc["active"]["branch"], "feat-x")
         self.assertEqual(doc["machines"], [{"id": "dev-1", "default": True, "active": True}])

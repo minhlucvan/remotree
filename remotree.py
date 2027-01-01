@@ -9,6 +9,7 @@ import sys
 sys.dont_write_bytecode = True
 import argparse
 import datetime
+import fnmatch
 import getpass
 import hashlib
 import json
@@ -25,7 +26,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 # --- name-bearing constants (a rename touches this block and the docs) ---
 PROG = "remotree"
 ENV_PREFIX = "REMOTREE_"
@@ -36,6 +37,11 @@ SSH_BACKUP_SUFFIX = ".remotree.bak"
 STATE_DIRNAME = "remotree"
 STATE_FILENAME = "active.json"
 WORKTREES_DIRNAME = "worktrees"
+RUNNERS_DIRNAME = "runners"
+LOCKS_DIRNAME = "locks"
+RUNNER_MARKER = ".remotree-runner"
+SNAPSHOT_REF_PREFIX = "refs/remotree/snapshots/"
+REMOTE_SETUP_EXIT = 97  # remote exec setup failures, distinct from a command's own exit code
 SESSION_PREFIX = "remotree-"
 MAX_SESSION_NAME = 96
 GIT_REFS_NAMESPACE = "remotree"
@@ -51,9 +57,15 @@ K_REPO_NAME = ENV_PREFIX + "REPO_NAME"
 K_MIN_FREE_GB = ENV_PREFIX + "MIN_FREE_GB"
 KNOWN_KEYS = (K_MACHINES, K_DEFAULT, K_AGENT, K_ROOT, K_REPO_NAME, K_MIN_FREE_GB)
 ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,31}$")
+ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 REPO_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+# Untracked paths matching these are never snapshotted. Tracked files that match
+# are already in the repository and stay included. Matching is on path segments
+# (case-sensitive) so `certs/server.pem` and `deep/.ssh/id_rsa` are both excluded.
+SNAPSHOT_SECRET_GLOBS = (".env", ".env.*", ".envrc", ".netrc", ".npmrc", "*.pem", "*.key", "id_rsa*", "*.p12", "*.pfx")
+SNAPSHOT_SECRET_DIRS = (".ssh", ".aws")
 # --- errors and output ---
 class RemotreeError(Exception):
     def __init__(self, message: str, hint: Optional[str] = None, gate: str = "error", code: int = 1) -> None:
@@ -92,8 +104,8 @@ def run_local(argv: Sequence[str], *, input_text: Optional[str] = None, cwd: Opt
         return subprocess.run( list(argv), input=input_text, cwd=cwd, env=env if env is not None else _local_env(), text=True, encoding="utf-8", errors="replace", stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, )
     except FileNotFoundError:
         raise RemotreeError( "`%s` was not found on PATH" % argv[0], hint="install %s (remotree needs python3, git and an OpenSSH client locally), then retry" % argv[0], gate="local tools", )
-def git_local(args: Sequence[str], *, cwd: Optional[str] = None, check: bool = True, gate: str = "git") -> subprocess.CompletedProcess:
-    proc = run_local(["git"] + list(args), cwd=cwd)
+def git_local(args: Sequence[str], *, cwd: Optional[str] = None, check: bool = True, gate: str = "git", env: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess:
+    proc = run_local(["git"] + list(args), cwd=cwd, env=env)
     if check and proc.returncode != 0:
         detail = _first_line(proc.stderr or proc.stdout) or ("exit %d" % proc.returncode)
         raise RemotreeError("git %s failed: %s" % (args[0] if args else "command", detail), hint="check the git error above and retry", gate=gate)
@@ -512,6 +524,75 @@ def local_git_config(repo: Repo, key: str) -> Optional[str]:
 def local_dirty(repo: Repo) -> bool:
     proc = git_local(["status", "--porcelain", "--untracked-files=normal"], cwd=repo.toplevel, check=False)
     return bool(proc.stdout.strip())
+# --- local-first snapshot for `exec` ---
+@dataclass
+class Snapshot:
+    sha: str
+    branch: Optional[str]
+    runner_key: str
+    excluded: List[str] = field(default_factory=list)
+    user_name: str = ""
+    user_email: str = ""
+def _is_secret_like(path: str) -> bool:
+    """True when any path segment matches the untracked secret-like list."""
+    parts = [part for part in path.split("/") if part]
+    if any(part in SNAPSHOT_SECRET_DIRS for part in parts): return True
+    return any(fnmatch.fnmatchcase(part, pattern) for part in parts for pattern in SNAPSHOT_SECRET_GLOBS)
+def _snapshot_runner_key(repo: Repo, branch: Optional[str], head_sha: Optional[str]) -> str:
+    if branch:
+        if not _branch_looks_valid(repo, branch): raise RemotreeError( "current branch %r cannot be used as a runner key" % branch, hint="check out a normal branch (for example `git switch -c feat-x`) and retry `remotree exec`", gate="snapshot", )
+        return branch
+    if head_sha: return "detached-" + head_sha[:7]
+    raise RemotreeError( "cannot snapshot a detached HEAD without a commit", hint="check out a branch or commit first, then retry `remotree exec`", gate="snapshot" )
+def create_snapshot(repo: Repo) -> Snapshot:
+    """Commit the local WORKING TREE as a root commit without touching the real index/HEAD.
+
+    A private GIT_INDEX_FILE in a fresh temporary directory is seeded from HEAD,
+    updated from tracked paths (`git add -u`), then filled with untracked
+    non-ignored files that do not match the secret-like exclusion list (secret
+    paths are filtered before `git add`, so their blobs never enter the object
+    database). `git write-tree` + `git commit-tree` create a parentless commit;
+    no local ref or index is written. The temporary directory is always removed.
+    """
+    user_name = local_git_config(repo, "user.name")
+    user_email = local_git_config(repo, "user.email")
+    if not user_name or not user_email: raise RemotreeError( "local git identity is incomplete (user.name and user.email are required to create a snapshot commit)", hint="set them locally, e.g. `git config user.name \"Your Name\"` and `git config user.email you@example.invalid`, then retry", gate="local git identity", )
+    branch = current_local_branch(repo)
+    head_sha = resolve_commit(repo, "HEAD")
+    runner_key = _snapshot_runner_key(repo, branch, head_sha)
+    timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    subject = ("branch %s" % branch) if branch else "detached HEAD"
+    message = "remotree snapshot: %s at %s" % (subject, timestamp)
+    tempdir = tempfile.mkdtemp(prefix="remotree-index-%d-" % os.getpid())
+    index_path = os.path.join(tempdir, "index")
+    env = _local_env({"GIT_INDEX_FILE": index_path})
+    try:
+        def snap_git(args: Sequence[str], what: str) -> subprocess.CompletedProcess:
+            proc = run_local(["git"] + list(args), cwd=repo.toplevel, env=env)
+            if proc.returncode != 0:
+                detail = _first_line(proc.stderr or proc.stdout) or ("exit %d" % proc.returncode)
+                raise RemotreeError("snapshot %s failed: %s" % (what, detail), hint="check the local git repository and retry; your index, branch and HEAD were not changed", gate="snapshot")
+            return proc
+        if head_sha: snap_git(["read-tree", "HEAD"], "read-tree")
+        else: snap_git(["read-tree", "--empty"], "read-tree")
+        # Tracked changes/deletions only first: untracked secret-like files are never hashed.
+        cached = snap_git(["ls-files", "--cached", "-z"], "tracked listing").stdout or ""
+        if cached.strip("\0"): snap_git(["add", "-u", "--", "."], "add of tracked changes")
+        others = snap_git(["ls-files", "--others", "--exclude-standard", "-z"], "untracked listing").stdout or ""
+        excluded: List[str] = []
+        to_add: List[str] = []
+        for path in [p for p in others.split("\0") if p]:
+            if _is_secret_like(path): excluded.append(path)
+            else: to_add.append(path)
+        for start in range(0, len(to_add), 200):
+            snap_git(["add", "--"] + to_add[start:start + 200], "add of untracked files")
+        tree = snap_git(["write-tree"], "write-tree").stdout.strip()
+        if not re.match(r"^[0-9a-f]{40,64}$", tree): raise RemotreeError("snapshot write-tree returned no tree id", hint="check the local git repository and retry", gate="snapshot")
+        sha = snap_git(["commit-tree", tree, "-m", message], "commit").stdout.strip()
+        if not re.match(r"^[0-9a-f]{40,64}$", sha): raise RemotreeError("snapshot commit-tree returned no commit id", hint="check the local git repository and retry", gate="snapshot")
+        return Snapshot(sha=sha, branch=branch, runner_key=runner_key, excluded=excluded, user_name=user_name, user_email=user_email)
+    finally:
+        shutil.rmtree(tempdir, ignore_errors=True)
 # --- SSH alias setup (local only) ---
 def _home() -> str:
     return os.path.expanduser("~")
@@ -901,6 +982,29 @@ def _script(cfg: Config, **values: str) -> str:
     for key in sorted(values):
         text += _bash_assign(key, values[key])
     return text
+def _sh_runner_scan() -> str:
+    """Recursive walk of RUNNERS_DIR that stops at runner dirs (never descends into caches).
+
+    Calls on_runner_candidate REL for directories holding a real marker file and
+    on_foreign_runner REL LINK for any other entry. Bash 3.2 / BSD compatible.
+    """
+    return r"""
+scan_runners() {
+  local dir="$1" rel="$2" entry name child any=0 link=0
+  if [ -f "$dir/.remotree-runner" ] && [ ! -L "$dir/.remotree-runner" ]; then on_runner_candidate "$rel"; return; fi
+  for entry in "$dir"/* "$dir"/.[!.]*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    any=1
+    name="${entry##*/}"
+    child="${rel:+$rel/}$name"
+    if [ -d "$entry" ] && [ ! -L "$entry" ]; then scan_runners "$entry" "$child"; else
+      link=0; [ -L "$entry" ] && link=1
+      on_foreign_runner "$child" "$link"
+    fi
+  done
+  if [ "$any" = 0 ] && [ -n "$rel" ]; then on_foreign_runner "$rel" 0; fi
+}
+"""
 def open_prep_script(cfg: Config, user_name: str, user_email: str) -> str:
     text = _script(cfg, USER_NAME=user_name, USER_EMAIL=user_email) + r"""
 [ ! -L "$ROOT" ] || fail "root guard" "remote root $(home_display "$ROOT") is a symlink; refusing" "use the real path or remove the symlink"
@@ -960,7 +1064,7 @@ def status_script(cfg: Config) -> str:
             parts = shlex.split(cfg.agent); agent_bin = parts[0] if parts else ""
         except ValueError:
             agent_bin = ""
-    text = _script(cfg, AGENT_BIN=agent_bin) + r"""
+    text = _script(cfg, AGENT_BIN=agent_bin) + _sh_runner_scan() + r"""
 export GIT_OPTIONAL_LOCKS=0
 emit root "$(home_display "$ROOT")"; emit disk_avail_kb "$(disk_avail_kb "$ROOT")"
 gv="$(git --version 2>/dev/null || true)"; emit git_ok "$( [ -n "$gv" ] && printf 1 || printf 0 )"; emit git_version "$gv"
@@ -978,6 +1082,15 @@ if [ "$REPO_BARE" = 1 ]; then
   done <<< "$WT_LIST"
 fi
 if have tmux; then tmux list-sessions -F '#{session_name}' 2>/dev/null | while IFS= read -r s; do case "$s" in remotree-*) emit session "$s" ;; esac; done; fi
+RUNNERS_DIR="$ROOT/runners/$REPO"; LOCKS_DIR="$ROOT/locks/$REPO"
+emit runner_tree_symlink "$( [ -L "$ROOT/runners" ] || [ -L "$RUNNERS_DIR" ] && printf 1 || printf 0 )"
+on_runner_candidate() {
+  local rel="$1" lk=0
+  if [ -e "$LOCKS_DIR/$rel.lock" ] || [ -L "$LOCKS_DIR/$rel.lock" ]; then lk=1; fi
+  emit runner "$(home_display "$RUNNERS_DIR/$rel")$sep$rel$sep$lk"
+}
+on_foreign_runner() { emit foreign_runner "$(home_display "$RUNNERS_DIR/$1")$sep$1$sep$2"; }
+if [ -d "$RUNNERS_DIR" ] && [ ! -L "$RUNNERS_DIR" ] && [ ! -L "$ROOT/runners" ]; then scan_runners "$RUNNERS_DIR" ""; fi
 """
     return text
 def enter_script(cfg: Config, machine_id: str, branch: str, session: str, session_cmd: str, min_free_kb: int) -> str:
@@ -1071,8 +1184,99 @@ exec "${argv[@]}"
 """
     return text.replace("__ARGV__", tokens)
 
+def exec_prep_script(cfg: Config, user_name: str, user_email: str) -> str:
+    """Ensure the managed hub exists (bare + remotree.managed) before a snapshot push."""
+    text = _script(cfg, USER_NAME=user_name, USER_EMAIL=user_email) + r"""
+[ ! -L "$ROOT" ] || fail "root guard" "remote root $(home_display "$ROOT") is a symlink; refusing" "use the real path or remove the symlink"
+mkdir -p "$ROOT" 2>/dev/null || fail "remote root" "could not create remote root $(home_display "$ROOT")" "check permissions on the remote home or set REMOTREE_ROOT to a writable directory"
+emit home "$HOME"; emit root "$ROOT"; emit disk_avail_kb "$(disk_avail_kb "$ROOT")"
+if [ -L "$GIT_DIR" ]; then fail "repo" "remote repo path $(home_display "$GIT_DIR") is a symlink; refusing" "remove the symlink or set REMOTREE_REPO_NAME to another key"; fi
+if [ -e "$GIT_DIR" ]; then
+  is_bare || fail "repo" "remote path $(home_display "$GIT_DIR") exists but is not a bare git repo" "move it aside or set REMOTREE_REPO_NAME to another key; refusing to clobber"
+  is_managed || fail "repo" "remote path $(home_display "$GIT_DIR") is a bare git repo that remotree did not create (missing remotree.managed); refusing to adopt it" "set REMOTREE_REPO_NAME to another key or move that repository aside"
+  emit repo_created 0
+else
+  out="$(git init --bare "$GIT_DIR" 2>&1)" || fail "repo" "git init --bare failed at $(home_display "$GIT_DIR"): $(oneline "$out")" "check that git is installed and the remote root is writable"
+  git -C "$GIT_DIR" config remotree.managed true || fail "repo" "could not mark the new remote bare repo as managed" "check that $GIT_DIR/config is writable"
+  emit repo_created 1
+fi
+for kv in "user.name:$USER_NAME" "user.email:$USER_EMAIL"; do
+  key="${kv%%:*}"; val="${kv#*:}"
+  [ -n "$(git -C "$GIT_DIR" config --get "$key" 2>/dev/null || true)" ] || git -C "$GIT_DIR" config "$key" "$val" || fail "repo" "could not set $key in the remote bare repo" "check that $GIT_DIR/config is writable"
+done
+emit git_dir "$(home_display "$GIT_DIR")"; emit status ok
+"""
+    return text
+def exec_run_script(cfg: Config, machine_id: str, snapshot: str, runner_key: str, argv: Sequence[str], env_pairs: Sequence[Tuple[str, str]] = ()) -> str:
+    """Update/create the warm runner under a per-runner mkdir lock, then run argv.
+
+    Setup failures exit REMOTE_SETUP_EXIT (distinct from the command's own code);
+    the command's exit code is preserved and the lock is released by an EXIT trap.
+    """
+    tokens = " ".join(shlex.quote(arg) for arg in argv)
+    pre = (_bash_assign("PLAIN_ERRORS", "1") + _bash_assign("REMOTE_SETUP_EXIT", str(REMOTE_SETUP_EXIT))
+           + "fail() { printf 'remotree: error: [%s] %s\\nnext: %s\\n' \"$1\" \"$2\" \"$3\" >&2; exit \"$REMOTE_SETUP_EXIT\"; }\n")
+    text = _path_header(cfg.root_raw, cfg.repo_key, pre)
+    for key, value in sorted({"MACHINE": machine_id, "SNAPSHOT": snapshot, "RUNNER_KEY": runner_key}.items()):
+        text += _bash_assign(key, value)
+    text += r"""
+RUNNERS_DIR="$ROOT/runners/$REPO"
+LOCKS_DIR="$ROOT/locks/$REPO"
+RUNNER="$RUNNERS_DIR/$RUNNER_KEY"
+LOCK_DIR="$LOCKS_DIR/$RUNNER_KEY.lock"
+assert_under_root "$RUNNER"
+assert_under_root "$LOCK_DIR"
+if [ -L "$GIT_DIR" ]; then fail "path guard" "remote repo path $(home_display "$GIT_DIR") is a symlink; refusing" "remove the symlink or use the real path"; fi
+is_bare || fail "workspace" "remote hub $(home_display "$GIT_DIR") is missing on machine '$MACHINE'" "retry \`remotree exec\` or \`remotree open <branch>\`; nothing was run"
+is_managed || fail "repo" "remote path $(home_display "$GIT_DIR") is not managed by remotree (missing remotree.managed); refusing to run in it" "set REMOTREE_REPO_NAME to another key or move that repository aside; nothing was run"
+if ! mkdir -p -- "${LOCK_DIR%/*}" 2>/dev/null; then fail "runner" "could not create lock directory $(home_display "${LOCK_DIR%/*}")" "check permissions under the remote root and retry; nothing was run"; fi
+if ! mkdir -- "$LOCK_DIR" 2>/dev/null; then
+  if [ -d "$LOCK_DIR" ] && [ ! -L "$LOCK_DIR" ]; then fail "runner" "runner '$RUNNER_KEY' on machine '$MACHINE' is busy: another remote command is running; try another machine or wait" "wait for the running command to finish and retry, or pass -m <other>; the lock was not taken over and nothing was run"; fi
+  fail "runner" "could not create runner lock $(home_display "$LOCK_DIR")" "check permissions under the remote root and retry; nothing was run"
+fi
+release_lock() { rmdir -- "$LOCK_DIR" 2>/dev/null || true; }
+trap release_lock EXIT
+trap 'release_lock; exit 130' INT
+trap 'release_lock; exit 143' TERM
+trap 'release_lock; exit 129' HUP
+runner_ok=0
+if [ -e "$RUNNER" ] || [ -L "$RUNNER" ]; then
+  if [ -L "$RUNNER" ]; then fail "runner" "remote runner path $(home_display "$RUNNER") is a symlink; refusing" "remove the symlink or run \`remotree cleanup\`; nothing was run"; fi
+  [ -d "$RUNNER" ] || fail "runner" "remote runner path $(home_display "$RUNNER") exists but is not a directory; refusing to touch it" "move it aside or choose another branch; nothing was run"
+  if [ ! -f "$RUNNER/.remotree-runner" ] || [ -L "$RUNNER/.remotree-runner" ]; then fail "runner" "remote path $(home_display "$RUNNER") exists but is not a remotree runner (missing .remotree-runner); refusing to touch it" "move it aside or run \`remotree cleanup\`; nothing was run"; fi
+  grep -qxF "repo=$REPO" "$RUNNER/.remotree-runner" 2>/dev/null || fail "runner" "remote runner $(home_display "$RUNNER") has an unrecognized .remotree-runner marker; refusing to touch it" "move it aside or run \`remotree cleanup\`; nothing was run"
+  origin="$(git -C "$RUNNER" config --get remote.origin.url 2>/dev/null || true)"
+  [ "$origin" = "$GIT_DIR" ] || fail "runner" "remote runner $(home_display "$RUNNER") does not point at the managed hub $(home_display "$GIT_DIR") (origin: ${origin:-unset}); refusing to touch it" "move it aside or run \`remotree cleanup\`; nothing was run"
+  git -C "$RUNNER" rev-parse --git-dir >/dev/null 2>&1 || fail "runner" "remote runner $(home_display "$RUNNER") is not a readable git checkout; refusing to touch it" "run \`remotree cleanup\` to remove the disposable runner and retry; nothing was run"
+  runner_ok=1
+fi
+if [ "$runner_ok" = 1 ]; then
+  out="$(git -C "$RUNNER" fetch --quiet --no-tags origin "refs/remotree/snapshots/$SNAPSHOT" 2>&1)" || fail "snapshot" "snapshot $SNAPSHOT was not found in the remote hub on machine '$MACHINE': $(oneline "$out")" "check the push and retry \`remotree exec\`; nothing was run"
+  out="$(git -C "$RUNNER" reset --hard --quiet FETCH_HEAD 2>&1)" || fail "runner" "could not update runner $(home_display "$RUNNER") to snapshot $SNAPSHOT: $(oneline "$out")" "run \`remotree cleanup\` to remove the disposable runner and retry; nothing was run"
+  out="$(git -C "$RUNNER" clean -fd --quiet 2>&1)" || fail "runner" "could not clean untracked files in runner $(home_display "$RUNNER"): $(oneline "$out")" "inspect the runner manually or run \`remotree cleanup\`; nothing was run"
+else
+  mkdir -p -- "${RUNNER%/*}" 2>/dev/null || fail "runner" "could not create runner parent $(home_display "${RUNNER%/*}")" "check permissions under the remote root; nothing was run"
+  out="$(git clone --no-checkout --quiet "$GIT_DIR" "$RUNNER" 2>&1)" || { rmdir -- "$RUNNER" 2>/dev/null || true; fail "runner" "could not create runner $(home_display "$RUNNER") from hub $(home_display "$GIT_DIR"): $(oneline "$out")" "check git and permissions under the remote root; nothing was run"; }
+  git -C "$RUNNER" remote set-url origin "$GIT_DIR" >/dev/null 2>&1 || fail "runner" "could not set the runner origin to the managed hub $(home_display "$GIT_DIR")" "run \`remotree cleanup\` and retry; nothing was run"
+  if [ -d "$RUNNER/.git/info" ] && [ ! -L "$RUNNER/.git/info" ]; then :; else mkdir -p -- "$RUNNER/.git/info" 2>/dev/null || fail "runner" "could not prepare runner metadata at $(home_display "$RUNNER/.git/info")" "check permissions under the remote root; nothing was run"; fi
+  if ! grep -qxF ".remotree-runner" "$RUNNER/.git/info/exclude" 2>/dev/null; then printf '%s\n' ".remotree-runner" >> "$RUNNER/.git/info/exclude" || fail "runner" "could not exclude the runner marker from runner git state" "check permissions under the remote root; nothing was run"; fi
+  if ! printf 'remotree-runner\nrepo=%s\n' "$REPO" > "$RUNNER/.remotree-runner" 2>/dev/null; then fail "runner" "could not write the runner marker at $(home_display "$RUNNER/.remotree-runner")" "check permissions under the remote root; nothing was run"; fi
+  out="$(git -C "$RUNNER" fetch --quiet --no-tags origin "refs/remotree/snapshots/$SNAPSHOT" 2>&1)" || fail "snapshot" "snapshot $SNAPSHOT was not found in the remote hub on machine '$MACHINE': $(oneline "$out")" "check the push and retry \`remotree exec\`; nothing was run"
+  out="$(git -C "$RUNNER" checkout --quiet --detach FETCH_HEAD 2>&1)" || fail "runner" "could not check out snapshot $SNAPSHOT in runner $(home_display "$RUNNER"): $(oneline "$out")" "run \`remotree cleanup\` to remove the disposable runner and retry; nothing was run"
+fi
+cd -- "$RUNNER" || fail "runner" "could not enter runner $(home_display "$RUNNER")" "inspect the remote runner permissions; nothing was run"
+set -- __ARGV__
+"""
+    if env_pairs:
+        exports = "".join("  export %s=%s\n" % (key, shlex.quote(value)) for key, value in env_pairs)
+        text += "(\n%s  \"$@\"\n)\n" % exports
+    else:
+        text += "\"$@\"\n"
+    text += "rc=$?\nexit \"$rc\"\n"
+    return text.replace("__ARGV__", tokens)
+
 def cleanup_inspect_script(cfg: Config, machine_id: str) -> str:
-    text = _script(cfg, MACHINE=machine_id) + r"""
+    text = _script(cfg, MACHINE=machine_id) + _sh_runner_scan() + r"""
 export GIT_OPTIONAL_LOCKS=0
 emit root "$(home_display "$ROOT")"; emit repo_key "$REPO"; emit git_dir "$(home_display "$GIT_DIR")"; emit wt_dir "$(home_display "$WT_DIR")"
 emit root_symlink "$( [ -L "$ROOT" ] && printf 1 || printf 0 )"
@@ -1093,18 +1297,63 @@ if [ "$REPO_BARE" = 1 ]; then
   git -C "$GIT_DIR" for-each-ref --format='%(refname:short)' refs/heads 2>/dev/null | while IFS= read -r b; do [ -n "$b" ] && emit branch "$b"; done
 fi
 if have tmux; then emit tmux_ok 1; tmux list-sessions -F '#{session_name}' 2>/dev/null | while IFS= read -r s; do case "$s" in remotree-*) emit session "$s" ;; esac; done; else emit tmux_ok 0; fi
+RUNNERS_DIR="$ROOT/runners/$REPO"; LOCKS_DIR="$ROOT/locks/$REPO"
+emit runner_tree_symlink "$( [ -L "$ROOT/runners" ] || [ -L "$RUNNERS_DIR" ] && printf 1 || printf 0 )"
+emit lock_tree_symlink "$( [ -L "$ROOT/locks" ] || [ -L "$LOCKS_DIR" ] && printf 1 || printf 0 )"
+on_runner_candidate() {
+  local rel="$1" rp="$RUNNERS_DIR/$1" link=0 lock=0 state="owned" reason="" marker_ok=0 git_ok=0 origin_ok=0 origin=""
+  link_in_path "$rp" && link=1
+  if [ "$link" = 1 ]; then state="unsafe"; reason="symlink in path"; fi
+  if [ -f "$rp/.remotree-runner" ] && [ ! -L "$rp/.remotree-runner" ] && grep -qxF "repo=$REPO" "$rp/.remotree-runner" 2>/dev/null; then marker_ok=1; fi
+  if [ "$marker_ok" != 1 ]; then state="unsafe"; [ -n "$reason" ] || reason="unrecognized runner marker"; fi
+  if git -C "$rp" rev-parse --git-dir >/dev/null 2>&1; then git_ok=1; fi
+  if [ "$git_ok" != 1 ]; then state="unsafe"; [ -n "$reason" ] || reason="not a readable git checkout"; fi
+  origin="$(git -C "$rp" config --get remote.origin.url 2>/dev/null || true)"
+  if [ "$git_ok" = 1 ] && [ "$origin" = "$GIT_DIR" ]; then origin_ok=1; fi
+  if [ "$git_ok" = 1 ] && [ "$origin_ok" != 1 ]; then state="unsafe"; [ -n "$reason" ] || reason="origin does not match the managed hub"; fi
+  if [ -e "$LOCKS_DIR/$rel.lock" ] || [ -L "$LOCKS_DIR/$rel.lock" ]; then lock=1; fi
+  emit runner "$(home_display "$rp")$sep$rel$sep$state$sep$link$sep$lock$sep$reason"
+}
+on_foreign_runner() { emit foreign_runner "$(home_display "$RUNNERS_DIR/$1")$sep$1$sep$2"; }
+if [ -d "$RUNNERS_DIR" ] && [ ! -L "$RUNNERS_DIR" ] && [ ! -L "$ROOT/runners" ]; then scan_runners "$RUNNERS_DIR" ""; fi
+if [ -d "$LOCKS_DIR" ] && [ ! -L "$LOCKS_DIR" ] && [ ! -L "$ROOT/locks" ]; then
+  find "$LOCKS_DIR" -name '*.lock' -print 2>/dev/null | while IFS= read -r lp; do
+    [ -n "$lp" ] || continue
+    emit lock "$(home_display "$lp")$sep${lp#"$LOCKS_DIR"/}"
+  done
+fi
 emit status ok
 """
     return text
-def cleanup_apply_script(cfg: Config, machine_id: str, target_branches: Sequence[str], sessions: Sequence[str], discard_dirty: bool, remove_repo: bool) -> str:
-    text = _script(cfg, MACHINE=machine_id, TARGET_BRANCHES="\n".join(target_branches), TARGET_SESSIONS="\n".join(sessions))
+def cleanup_apply_script(cfg: Config, machine_id: str, target_branches: Sequence[str], sessions: Sequence[str], discard_dirty: bool, remove_repo: bool, target_runners: Sequence[str] = (), scope_branch: Optional[str] = None) -> str:
+    text = _script(cfg, MACHINE=machine_id, TARGET_BRANCHES="\n".join(target_branches), TARGET_SESSIONS="\n".join(sessions), TARGET_RUNNERS="\n".join(target_runners), SCOPE_BRANCH=scope_branch or "") + _sh_runner_scan()
     text += "DISCARD_DIRTY=%d\nREMOVE_REPO=%d\n" % (1 if discard_dirty else 0, 1 if remove_repo else 0)
     text += r"""
 block=0; blockers=""
 add_blocker() { blockers="${blockers}blocker	$1
 "; block=1; }
+RUNNERS_DIR="$ROOT/runners/$REPO"; LOCKS_DIR="$ROOT/locks/$REPO"
+in_target_runners() {
+  local want="$1" tr
+  while IFS= read -r tr; do [ -n "$tr" ] || continue; [ "$tr" = "$want" ] && return 0; done <<< "$TARGET_RUNNERS"
+  return 1
+}
+on_runner_candidate() {
+  local rel="$1" disp
+  in_target_runners "$rel" && return 0
+  if [ "$REMOVE_REPO" = 1 ]; then disp="$(home_display "$RUNNERS_DIR/$rel")"; add_blocker "runner $disp remains and is not targeted by this cleanup; refusing --remove-repo while it exists"; fi
+}
+on_foreign_runner() {
+  local rel="$1" link="$2" disp
+  if [ "$REMOVE_REPO" = 1 ]; then
+    disp="$(home_display "$RUNNERS_DIR/$rel")"
+    if [ "$link" = 1 ]; then add_blocker "path $disp under the runner directory is a symlink; refusing cleanup"; else add_blocker "path $disp under the runner directory is not a tool-owned runner; refusing --remove-repo while it exists"; fi
+  fi
+}
 if [ -L "$ROOT" ]; then add_blocker "remote root $(home_display "$ROOT") is a symlink; refusing cleanup"; fi
 if [ -L "$ROOT/worktrees" ] || [ -L "$WT_DIR" ]; then add_blocker "worktree directory under $(home_display "$ROOT") is a symlink; refusing cleanup"; fi
+if [ -L "$ROOT/runners" ] || [ -L "$RUNNERS_DIR" ]; then add_blocker "runner directory under $(home_display "$ROOT") is a symlink; refusing cleanup"; fi
+if [ -L "$ROOT/locks" ] || [ -L "$LOCKS_DIR" ]; then add_blocker "lock directory under $(home_display "$ROOT") is a symlink; refusing cleanup"; fi
 detect_repo
 if [ "$REPO_EXISTS" = 1 ] && [ -L "$GIT_DIR" ]; then add_blocker "remote path $(home_display "$GIT_DIR") is a symlink; refusing cleanup"; elif [ "$REPO_EXISTS" = 1 ] && [ "$REPO_BARE" != 1 ]; then add_blocker "remote path $(home_display "$GIT_DIR") exists but is not a bare git repo; refusing cleanup"; elif [ "$REPO_BARE" = 1 ] && ! is_managed; then add_blocker "remote path $(home_display "$GIT_DIR") is not managed by remotree (missing remotree.managed); refusing to touch it"; fi
 WT_LIST=""; [ "$REPO_BARE" = 1 ] && WT_LIST="$(list_worktrees)"
@@ -1137,8 +1386,39 @@ while IFS= read -r br; do
   else check_targets="${check_targets}missing$sep$br
 "; fi
 done <<< "$TARGET_BRANCHES"
+check_runners=""
+while IFS= read -r tr; do
+  [ -n "$tr" ] || continue
+  RUNNER="$RUNNERS_DIR/$tr"; LOCK_DIR="$LOCKS_DIR/$tr.lock"
+  if [ -L "$ROOT" ]; then add_blocker "remote root is a symlink; refusing to remove runner $(home_display "$RUNNER")"; continue; fi
+  case "$RUNNER" in "$RUNNERS_DIR"/*) ;; *) add_blocker "calculated runner path is outside the runner directory; refusing"; continue ;; esac
+  case "/$RUNNER/" in */../*|*/./*) add_blocker "calculated runner path contains '.' or '..' segments; refusing"; continue ;; esac
+  if link_in_path "$RUNNER"; then add_blocker "refusing a symlink in the path of $(home_display "$RUNNER")"; continue; fi
+  if [ -L "$RUNNER" ]; then add_blocker "runner path $(home_display "$RUNNER") is a symlink; refusing to remove it"; continue; fi
+  if [ ! -d "$RUNNER" ]; then add_blocker "expected runner $(home_display "$RUNNER") is missing; refusing to remove it"; continue; fi
+  if [ ! -f "$RUNNER/.remotree-runner" ] || [ -L "$RUNNER/.remotree-runner" ] || ! grep -qxF "repo=$REPO" "$RUNNER/.remotree-runner" 2>/dev/null; then add_blocker "runner $(home_display "$RUNNER") is not a tool-owned runner for this repo; refusing to remove it"; continue; fi
+  origin="$(git -C "$RUNNER" config --get remote.origin.url 2>/dev/null || true)"
+  if [ "$origin" != "$GIT_DIR" ]; then add_blocker "runner $(home_display "$RUNNER") does not point at the managed hub $(home_display "$GIT_DIR"); refusing to remove it"; continue; fi
+  if [ -e "$LOCK_DIR" ] || [ -L "$LOCK_DIR" ]; then add_blocker "runner $(home_display "$RUNNER") is busy (lock $(home_display "$LOCK_DIR") is held); wait for the running command to finish before cleanup"; continue; fi
+  check_runners="${check_runners}clean$sep$tr
+"
+done <<< "$TARGET_RUNNERS"
+LOCK_LIST=""
+if [ -d "$LOCKS_DIR" ] && [ ! -L "$LOCKS_DIR" ] && [ ! -L "$ROOT/locks" ]; then LOCK_LIST="$(find "$LOCKS_DIR" -name '*.lock' -print 2>/dev/null || true)"; fi
+while IFS= read -r lp; do
+  [ -n "$lp" ] || continue
+  lrel="${lp#"$LOCKS_DIR"/}"; lrel="${lrel%.lock}"
+  if in_target_runners "$lrel"; then continue; fi
+  if [ -n "$SCOPE_BRANCH" ]; then
+    [ "$lrel" = "$SCOPE_BRANCH" ] || continue
+    add_blocker "runner lock $(home_display "$lp") exists for branch '$SCOPE_BRANCH' (a command may be running, or a stale lock remains); wait or remove it manually before cleanup"
+  else
+    add_blocker "runner lock $(home_display "$lp") exists (a command may be running, or a stale lock remains); wait or remove it manually before cleanup"
+  fi
+done <<< "$LOCK_LIST"
 if [ "$REMOVE_REPO" = 1 ]; then
   if [ "$REPO_EXISTS" = 1 ] && [ "$REPO_BARE" != 1 ]; then add_blocker "remote path $(home_display "$GIT_DIR") is not a bare git repo; refusing --remove-repo"; fi
+  if [ -d "$RUNNERS_DIR" ] && [ ! -L "$RUNNERS_DIR" ] && [ ! -L "$ROOT/runners" ]; then scan_runners "$RUNNERS_DIR" ""; fi
   if [ "$REPO_BARE" = 1 ]; then
     while IFS="$sep" read -r wp wb flags; do
       case "$flags" in *,bare,*) continue ;; esac
@@ -1151,6 +1431,24 @@ if [ "$REMOVE_REPO" = 1 ]; then
 fi
 while IFS= read -r s; do [ -n "$s" ] || continue; case "$s" in remotree-*) ;; *) add_blocker "refusing to kill non-remotree tmux session '$s'"; continue ;; esac; done <<< "$TARGET_SESSIONS"
 if [ "$block" = 1 ]; then printf '%s' "$blockers"; emit status blocked; exit 0; fi
+ACQUIRED_LOCKS=""
+release_acquired_locks() {
+  local lp
+  while IFS= read -r lp; do [ -n "$lp" ] || continue; rmdir -- "$lp" 2>/dev/null || true; done <<< "$ACQUIRED_LOCKS"
+  ACQUIRED_LOCKS=""
+}
+trap release_acquired_locks EXIT
+trap 'release_acquired_locks; exit 130' INT
+trap 'release_acquired_locks; exit 143' TERM
+trap 'release_acquired_locks; exit 129' HUP
+while IFS= read -r tr; do
+  [ -n "$tr" ] || continue
+  LOCK_DIR="$LOCKS_DIR/$tr.lock"
+  if ! mkdir -p -- "${LOCK_DIR%/*}" 2>/dev/null; then fail "cleanup" "could not create lock directory $(home_display "${LOCK_DIR%/*}")" "check permissions under the remote root; nothing was removed"; fi
+  if ! mkdir -- "$LOCK_DIR" 2>/dev/null; then fail "cleanup" "runner '$tr' became busy (lock $(home_display "$LOCK_DIR") appeared before removal); nothing was removed" "wait for the running command to finish and rerun cleanup"; fi
+  ACQUIRED_LOCKS="${ACQUIRED_LOCKS}${LOCK_DIR}
+"
+done <<< "$TARGET_RUNNERS"
 if [ -n "$TARGET_SESSIONS" ]; then
   if ! have tmux; then emit warning "tmux is not installed; no sessions were killed"; else
     while IFS= read -r s; do
@@ -1165,6 +1463,20 @@ prune_parents() {
   local p="${1%/*}"
   while [ -n "$p" ] && [ "$p" != "$WT_DIR" ] && [ "$p" != "$ROOT" ]; do
     case "$p" in "$WT_DIR"/*) rmdir "$p" 2>/dev/null || break; emit dir_removed "$(home_display "$p")" ;; *) break ;; esac
+    p="${p%/*}"
+  done
+}
+prune_lock_parents() {
+  local p="${1%/*}"
+  while [ -n "$p" ] && [ "$p" != "$LOCKS_DIR" ] && [ "$p" != "$ROOT" ]; do
+    case "$p" in "$LOCKS_DIR"/*) rmdir "$p" 2>/dev/null || break; emit dir_removed "$(home_display "$p")" ;; *) break ;; esac
+    p="${p%/*}"
+  done
+}
+prune_runner_parents() {
+  local p="${1%/*}"
+  while [ -n "$p" ] && [ "$p" != "$RUNNERS_DIR" ] && [ "$p" != "$ROOT" ]; do
+    case "$p" in "$RUNNERS_DIR"/*) rmdir "$p" 2>/dev/null || break; emit dir_removed "$(home_display "$p")" ;; *) break ;; esac
     p="${p%/*}"
   done
 }
@@ -1188,6 +1500,24 @@ if [ "$REPO_BARE" = 1 ]; then
   if [ "$removed" != "0" ] || [ "$missing" != "0" ]; then rmdir "$WT_DIR" 2>/dev/null && emit dir_removed "$(home_display "$WT_DIR")" || true; fi
   if [ "$removed" != "0" ] || [ "$missing" != "0" ]; then rmdir "$ROOT/worktrees" 2>/dev/null && emit dir_removed "$(home_display "$ROOT/worktrees")" || true; fi
 fi
+removed_runners=0
+while IFS= read -r tr; do
+  [ -n "$tr" ] || continue
+  RUNNER="$RUNNERS_DIR/$tr"; LOCK_DIR="$LOCKS_DIR/$tr.lock"
+  if link_in_path "$RUNNER" || [ -L "$RUNNER" ] || [ ! -d "$RUNNER" ] || [ ! -f "$RUNNER/.remotree-runner" ] || [ -L "$RUNNER/.remotree-runner" ] || ! grep -qxF "repo=$REPO" "$RUNNER/.remotree-runner" 2>/dev/null; then fail "cleanup" "runner $(home_display "$RUNNER") changed before removal; refusing to remove it" "inspect the runner path and rerun cleanup"; fi
+  origin="$(git -C "$RUNNER" config --get remote.origin.url 2>/dev/null || true)"
+  if [ "$origin" != "$GIT_DIR" ]; then fail "cleanup" "runner $(home_display "$RUNNER") no longer points at the managed hub $(home_display "$GIT_DIR"); refusing to remove it" "inspect the runner path and rerun cleanup"; fi
+  rm -rf -- "$RUNNER" || fail "cleanup" "could not remove runner $(home_display "$RUNNER")" "inspect permissions under the remote root and rerun cleanup"
+  emit runner_removed "$(home_display "$RUNNER")"
+  removed_runners=$((removed_runners + 1))
+  rmdir -- "$LOCK_DIR" 2>/dev/null || true
+  prune_lock_parents "$LOCK_DIR"
+  prune_runner_parents "$RUNNER"
+done <<< "$TARGET_RUNNERS"
+rmdir "$RUNNERS_DIR" 2>/dev/null && emit dir_removed "$(home_display "$RUNNERS_DIR")" || true
+rmdir "$ROOT/runners" 2>/dev/null && emit dir_removed "$(home_display "$ROOT/runners")" || true
+rmdir "$LOCKS_DIR" 2>/dev/null && emit dir_removed "$(home_display "$LOCKS_DIR")" || true
+rmdir "$ROOT/locks" 2>/dev/null && emit dir_removed "$(home_display "$ROOT/locks")" || true
 if [ "$REMOVE_REPO" = 1 ]; then
   if [ "$REPO_EXISTS" != 1 ]; then emit repo_absent "$(home_display "$GIT_DIR")"; else
     [ ! -L "$GIT_DIR" ] || fail "cleanup" "refusing to remove symlinked repo path" "remove the symlink yourself"
@@ -1199,6 +1529,14 @@ if [ "$REMOVE_REPO" = 1 ]; then
       remaining="$(printf '%s%s\n' "$remaining" "$wp")"
     done <<< "$WT_LIST"
     [ -z "$remaining" ] || fail "cleanup" "worktrees remain at $(oneline "$remaining"); refusing --remove-repo" "remove or clean up those worktrees first; nothing was deleted"
+    if [ -d "$RUNNERS_DIR" ] && [ ! -L "$RUNNERS_DIR" ]; then
+      left="$(find "$RUNNERS_DIR" -mindepth 1 -print 2>/dev/null | head -n 1)"
+      [ -z "$left" ] || fail "cleanup" "paths remain under $(home_display "$RUNNERS_DIR") (first: $(home_display "$left")); refusing --remove-repo" "remove or clean up those paths first; the bare repo was not removed"
+    fi
+    if [ -d "$LOCKS_DIR" ] && [ ! -L "$LOCKS_DIR" ]; then
+      left="$(find "$LOCKS_DIR" -mindepth 1 -print 2>/dev/null | head -n 1)"
+      [ -z "$left" ] || fail "cleanup" "paths remain under $(home_display "$LOCKS_DIR") (first: $(home_display "$left")); refusing --remove-repo" "wait for running commands or remove stale locks first; the bare repo was not removed"
+    fi
     rm -rf -- "$GIT_DIR" || fail "cleanup" "could not remove bare repo $(home_display "$GIT_DIR")" "remove it manually after checking permissions"
     emit repo_removed "$(home_display "$GIT_DIR")"
   fi
@@ -1341,9 +1679,17 @@ def _parse_status_remote(cfg: Config, machine: Machine, recs: Sequence[Tuple[str
         worktrees.append({ "path": path, "branch": branch or None, "clean": (not dirty_error) and dirty_entries == 0 and not in_progress_val, "dirty_entries": dirty_entries, "in_progress": in_progress_val, "dirty_error": dirty_error, "locked": ",locked," in flags, "detached": ",detached," in flags, })
         if dirty_error: warnings.append("could not read the state of worktree %s (git failed; treated as not clean)" % path)
     sessions = sorted(all_of(recs, "session"))
+    runners: List[Dict[str, Any]] = []
+    for value in all_of(recs, "runner"):
+        parts = value.split(SEP)
+        if len(parts) < 2: continue
+        runners.append({"path": parts[0], "key": parts[1], "locked": (len(parts) > 2 and parts[2] == "1")})
+    foreign_runners = [value.split(SEP)[0] for value in all_of(recs, "foreign_runner")]
+    if first(recs, "runner_tree_symlink") == "1": warnings.append("a runner directory under the remote root is a symlink; exec and cleanup refuse symlinked runner paths")
+    if foreign_runners: warnings.append("non-tool-owned path(s) under the runner directory are left alone: %s" % ", ".join(foreign_runners))
     if repo_exists and not repo_bare: warnings.append("remote path %s exists but is not a bare git repo; open refuses to clobber it" % repo_doc["path"])
     if repo_bare and not repo_managed: warnings.append("remote path %s is not managed by remotree (missing remotree.managed); open and cleanup will refuse it" % repo_doc["path"])
-    return { "reachable": True, "ssh": True, "root": first(recs, "root") or cfg.root_raw, "git": {"ok": git_ok, "version": git_version or None}, "tmux": {"ok": tmux_ok, "version": tmux_version or None}, "disk": {"available_gb": available_gb, "min_free_gb": cfg.min_free_gb, "warning": disk_warning}, "agent": agent_doc, "repo": repo_doc, "worktrees": worktrees, "sessions": sessions, "warnings": warnings, }
+    return { "reachable": True, "ssh": True, "root": first(recs, "root") or cfg.root_raw, "git": {"ok": git_ok, "version": git_version or None}, "tmux": {"ok": tmux_ok, "version": tmux_version or None}, "disk": {"available_gb": available_gb, "min_free_gb": cfg.min_free_gb, "warning": disk_warning}, "agent": agent_doc, "repo": repo_doc, "worktrees": worktrees, "sessions": sessions, "runners": runners, "warnings": warnings, }
 def _format_gb(value: float) -> str:
     return ("%g" % value)
 def _status_human_remote(doc: Dict[str, Any]) -> None:
@@ -1382,6 +1728,11 @@ def _status_human_remote(doc: Dict[str, Any]) -> None:
         out_line("  sessions:")
         for session in sessions: out_line("    %s" % session)
     else: out_line("  sessions: none")
+    runners = doc.get("runners", [])
+    if not runners: out_line("  runners: none")
+    else:
+        out_line("  runners:")
+        for runner in runners: out_line("    %s%s" % (runner["path"], " (locked)" if runner.get("locked") else ""))
     for warning in doc.get("warnings", []): out_line("  warning: %s" % warning)
 def _cmd_status(args: Any, repo: Repo) -> int:
     warnings: List[str] = []
@@ -1678,6 +2029,386 @@ def _cmd_run(args: Any, repo: Repo) -> int:
     sys.stderr.flush()
     script = run_script(cfg, machine.id, branch, args.argv, int(round(cfg.min_free_gb * 1048576)))
     return _stream_run(args.argv, script, machine, args.timeout)
+# --- exec: local-first snapshot + warm remote runner + multi-machine fan-out ---
+@dataclass
+class ExecResult:
+    machine_id: str
+    status: str  # exit | timeout | error | interrupted
+    code: Optional[int] = None
+    error: Optional[RemotreeError] = None
+    detail: str = ""
+    setup_remote: bool = False
+class _ExecPrinter:
+    """Thread-safe output: raw/clean for one target, `[id] ` prefixes for fan-out."""
+    def __init__(self, multi: bool) -> None:
+        self.multi = multi
+        self.lock = threading.Lock()
+    def line(self, machine_id: str, text: str, stream: Any = None) -> None:
+        target = stream if stream is not None else sys.stdout
+        with self.lock:
+            if self.multi:
+                sys.stdout.write("[%s] %s\n" % (machine_id, text)); sys.stdout.flush()
+            else:
+                target.write(text + "\n"); target.flush()
+    def error(self, machine_id: str, exc: RemotreeError) -> None:
+        for line in format_error(exc).splitlines(): self.line(machine_id, line, sys.stderr)
+    def warning(self, machine_id: str, text: str) -> None:
+        if self.multi: self.line(machine_id, "%s: warning: %s" % (PROG, text))
+        else: warn_line(text)
+def _exec_timeout_lines(machine_id: str, timeout: float) -> List[str]:
+    return [ "%s: error: [exec] command timed out after %ss on machine '%s'; the remote process may still be running" % (PROG, _format_gb(timeout), machine_id), "next: check the remote runner or rerun with a longer --timeout; nothing local was changed (the runner lock may stay held until the remote process exits)", ]
+def _parse_exec_env(raw_values: Sequence[str]) -> List[Tuple[str, str]]:
+    """Parse repeatable --env KEY=VALUE pairs; values are never echoed in errors."""
+    pairs: Dict[str, str] = {}
+    for raw in raw_values or []:
+        if "=" not in raw: raise UsageError("`--env` expects KEY=VALUE", hint="for example: `--env CI=1` or `--env NODE_ENV=test`; values are passed only to the command and never echoed", gate="exec")
+        key, value = raw.split("=", 1)
+        if not ENV_KEY_RE.match(key): raise UsageError("`--env` has an invalid variable name", hint="use letters, digits and '_' (not starting with a digit), for example: `--env CI=1`; the value was not echoed", gate="exec")
+        pairs[key] = value
+    return list(pairs.items())
+def _run_local_argv(argv: Sequence[str], repo: Repo, timeout: Optional[float], env_overrides: Optional[Sequence[Tuple[str, str]]] = None) -> int:
+    env = os.environ.copy()
+    if env_overrides:
+        for key, value in env_overrides: env[key] = value
+    try:
+        proc = subprocess.Popen(list(argv), cwd=repo.toplevel, start_new_session=True, env=env)
+    except FileNotFoundError:
+        raise RemotreeError("`%s` was not found on PATH" % argv[0], hint="install %s, then retry `remotree exec --local -- %s`; nothing ran" % (argv[0], argv[0]), gate="local tools")
+    try:
+        code = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_group(proc)
+        try: proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            _kill_group(proc, force=True)
+            try: proc.wait(timeout=5)
+            except subprocess.TimeoutExpired: pass
+        err_line("%s: error: [exec] local command timed out after %ss; the local process group was killed" % (PROG, _format_gb(timeout or 0)))
+        err_line("next: rerun with a longer --timeout or run the command directly")
+        return 1
+    except KeyboardInterrupt:
+        _kill_group(proc)
+        try: proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            _kill_group(proc, force=True)
+            try: proc.wait(timeout=5)
+            except subprocess.TimeoutExpired: pass
+        raise
+    if code < 0: return 128 + (-code)
+    return int(code)
+class _OutputPathRewriter:
+    """Replace the canonical remote runner path with the local worktree path, per line."""
+    def __init__(self, remote_runner: Optional[str], local_worktree: Optional[str]) -> None:
+        self.remote = remote_runner.encode("utf-8") if remote_runner else b""
+        self.local = local_worktree.encode("utf-8") if local_worktree else b""
+    def line(self, raw_line: bytes) -> bytes:
+        if not self.remote or self.remote == self.local: return raw_line
+        return raw_line.replace(self.remote, self.local)
+def _stream_exec(machine: Machine, script: str, timeout: Optional[float], printer: _ExecPrinter, active_procs: List[subprocess.Popen], proc_lock: Any, rewriter: Optional[_OutputPathRewriter] = None) -> Tuple[Optional[int], bool, bool, bool]:
+    """Stream one remote exec script. Returns (exit_code, timed_out, setup_error, interrupted).
+
+    Output is processed line by line so the remote runner path can be rewritten to
+    the local worktree path without corrupting bytes: single-target mode preserves
+    raw bytes/newlines; fan-out decodes each line with errors='replace' to add the
+    `[id] ` prefix. Lines without a newline are flushed at EOF or timeout.
+    """
+    full_argv = ["ssh"] + SSH_OPTIONS + [machine_target(machine), "bash", "-s"]
+    try:
+        proc = subprocess.Popen(full_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=(subprocess.STDOUT if printer.multi else subprocess.PIPE), start_new_session=True)
+    except FileNotFoundError:
+        raise RemotreeError("`ssh` was not found on PATH", hint="install an OpenSSH client and retry", gate="ssh")
+    with proc_lock: active_procs.append(proc)
+    def feed() -> None:
+        try:
+            assert proc.stdin is not None
+            proc.stdin.write(script.encode("utf-8")); proc.stdin.flush(); proc.stdin.close()
+        except (BrokenPipeError, OSError, ValueError): pass
+    writer = threading.Thread(target=feed, daemon=True); writer.start()
+    assert proc.stdout is not None
+    out_fd = proc.stdout.fileno()
+    err_fd = None
+    if not printer.multi:
+        assert proc.stderr is not None
+        err_fd = proc.stderr.fileno()
+    deadline = time.monotonic() + timeout if timeout else None
+    timed_out = False; interrupted = False; setup_error = False
+    out_buf = b""; err_buf = b""; merged_buf = b""
+    def scan_error_line(raw_line: bytes) -> None:
+        nonlocal setup_error
+        if raw_line.startswith(b"remotree: error: ["): setup_error = True
+    def rewrite_line(raw_line: bytes) -> bytes:
+        return rewriter.line(raw_line) if rewriter is not None else raw_line
+    def emit_merged_line(raw_line: bytes) -> None:
+        scan_error_line(raw_line)
+        printer.line(machine.id, rewrite_line(raw_line).decode("utf-8", "replace"))
+    def consume_merged(chunk: bytes) -> None:
+        nonlocal merged_buf
+        merged_buf += chunk
+        while b"\n" in merged_buf:
+            raw_line, merged_buf = merged_buf.split(b"\n", 1)
+            emit_merged_line(raw_line)
+    out_stream = getattr(sys.stdout, "buffer", None)
+    err_stream = getattr(sys.stderr, "buffer", None)
+    def write_out(data: bytes) -> None:
+        if out_stream is not None: out_stream.write(data); out_stream.flush()
+        else: sys.stdout.write(data.decode("utf-8", "replace")); sys.stdout.flush()
+    def write_err(data: bytes) -> None:
+        if err_stream is not None: err_stream.write(data); err_stream.flush()
+        else: sys.stderr.write(data.decode("utf-8", "replace")); sys.stderr.flush()
+    def consume_single_out(chunk: bytes) -> None:
+        nonlocal out_buf
+        out_buf += chunk
+        while b"\n" in out_buf:
+            raw_line, out_buf = out_buf.split(b"\n", 1)
+            write_out(rewrite_line(raw_line + b"\n"))
+    def consume_single_err(chunk: bytes) -> None:
+        nonlocal err_buf
+        err_buf += chunk
+        while b"\n" in err_buf:
+            raw_line, err_buf = err_buf.split(b"\n", 1)
+            scan_error_line(raw_line)
+            write_err(rewrite_line(raw_line + b"\n"))
+    def flush_partial() -> None:
+        nonlocal out_buf, err_buf, merged_buf
+        if printer.multi:
+            if merged_buf: emit_merged_line(merged_buf); merged_buf = b""
+        else:
+            if out_buf: write_out(rewrite_line(out_buf)); out_buf = b""
+            if err_buf:
+                scan_error_line(err_buf)
+                write_err(rewrite_line(err_buf)); err_buf = b""
+    try:
+        if printer.multi:
+            while True:
+                wait: Optional[float] = None
+                if deadline is not None:
+                    wait = deadline - time.monotonic()
+                    if wait <= 0: timed_out = True; break
+                ready, _, _ = select.select([out_fd], [], [], wait)
+                if not ready:
+                    if deadline is not None and time.monotonic() >= deadline: timed_out = True; break
+                    continue
+                chunk = os.read(out_fd, 65536)
+                if not chunk: break
+                consume_merged(chunk)
+        else:
+            fds = [out_fd, err_fd]
+            while fds:
+                wait = None
+                if deadline is not None:
+                    wait = deadline - time.monotonic()
+                    if wait <= 0: timed_out = True; break
+                ready, _, _ = select.select(fds, [], [], wait)
+                if not ready:
+                    if deadline is not None and time.monotonic() >= deadline: timed_out = True; break
+                    continue
+                for fd in ready:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        fds.remove(fd); continue
+                    if fd == out_fd: consume_single_out(chunk)
+                    else: consume_single_err(chunk)
+    except KeyboardInterrupt:
+        interrupted = True
+    finally:
+        if timed_out or interrupted: _kill_group(proc)
+        try: proc.stdout.close()
+        except OSError: pass
+        if proc.stderr is not None:
+            try: proc.stderr.close()
+            except OSError: pass
+    if timed_out or interrupted:
+        _kill_group(proc)
+        try: proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            _kill_group(proc, force=True)
+            try: proc.wait(timeout=5)
+            except subprocess.TimeoutExpired: pass
+        flush_partial()
+        writer.join(timeout=1)
+        with proc_lock:
+            try: active_procs.remove(proc)
+            except ValueError: pass
+        if interrupted: return None, False, False, True
+        return None, True, False, False
+    flush_partial()
+    code = int(proc.wait())
+    writer.join(timeout=1)
+    with proc_lock:
+        try: active_procs.remove(proc)
+        except ValueError: pass
+    if code == REMOTE_SETUP_EXIT and setup_error: return None, False, True, False
+    return code, False, False, False
+def _exec_target(machine: Machine, cfg: Config, repo: Repo, snapshot: Snapshot, argv: Sequence[str], timeout: Optional[float], printer: _ExecPrinter, active_procs: List[subprocess.Popen], proc_lock: Any, env_pairs: Sequence[Tuple[str, str]] = ()) -> ExecResult:
+    deadline = time.monotonic() + timeout if timeout else None
+    def remaining(limit: float) -> float:
+        if deadline is None: return limit
+        return max(0.0, min(limit, deadline - time.monotonic()))
+    def timed_out_result() -> ExecResult:
+        return ExecResult(machine.id, "timeout", detail="timeout")
+    try:
+        if deadline is not None and remaining(1.0) <= 0: return timed_out_result()
+        prep_recs = remote_records(machine, exec_prep_script(cfg, snapshot.user_name, snapshot.user_email), timeout=remaining(120.0), gate="exec")
+        disk_raw = (first(prep_recs, "disk_avail_kb") or "").strip()
+        if disk_raw.isdigit() and (int(disk_raw) / 1048576.0) < cfg.min_free_gb:
+            printer.warning(machine.id, "low disk space on machine '%s': %.2f GiB free, below REMOTREE_MIN_FREE_GB=%s (warning only)" % (machine.id, int(disk_raw) / 1048576.0, _format_gb(cfg.min_free_gb)))
+        remote_home_abs = first(prep_recs, "home") or ""
+        root_abs = first(prep_recs, "root") or ""
+        if not remote_home_abs.startswith("/"): remote_home_abs = remote_home(machine)
+        if not root_abs.startswith("/"): root_abs = expand_root_abs(cfg.root_raw, remote_home_abs)
+        git_dir_abs = root_abs.rstrip("/") + "/" + cfg.repo_key + ".git"
+        runner_abs = root_abs.rstrip("/") + "/runners/" + cfg.repo_key + "/" + snapshot.runner_key
+        rewriter = _OutputPathRewriter(runner_abs, os.path.realpath(repo.toplevel))
+        url = git_url(machine, git_dir_abs)
+        refspec = "%s:%s%s" % (snapshot.sha, SNAPSHOT_REF_PREFIX, snapshot.sha)
+        if deadline is not None and remaining(1.0) <= 0: return timed_out_result()
+        try:
+            push = run_local(["git", "-C", repo.toplevel, "push", url, refspec], env=git_ssh_env(), timeout=remaining(300.0))
+        except subprocess.TimeoutExpired:
+            if timeout is not None: return timed_out_result()
+            raise RemotreeError("git push of snapshot %s to machine '%s' timed out" % (_short(snapshot.sha), machine.id), hint="check the connection (`remotree status`) and retry; nothing was run", gate="push")
+        if push.returncode != 0:
+            detail = _git_error_detail(machine, push.stderr or push.stdout) or "push rejected"
+            raise RemotreeError("could not push snapshot %s to machine '%s': %s" % (_short(snapshot.sha), machine.id, detail), hint="check that SSH works and the remote hub is writable (`remotree status`), then retry; nothing was run and nothing was forced", gate="push")
+        if deadline is not None and remaining(1.0) <= 0: return timed_out_result()
+        script = exec_run_script(cfg, machine.id, snapshot.sha, snapshot.runner_key, argv, env_pairs)
+        stream_timeout = remaining(10 ** 9) if deadline is not None else None
+        code, timed_out, setup_error, interrupted = _stream_exec(machine, script, stream_timeout, printer, active_procs, proc_lock, rewriter=rewriter)
+        if interrupted: return ExecResult(machine.id, "interrupted")
+        if timed_out: return timed_out_result()
+        if setup_error: return ExecResult(machine.id, "error", setup_remote=True, detail="remote setup failed; see output above")
+        assert code is not None
+        return ExecResult(machine.id, "exit", code=code)
+    except RemotreeError as exc:
+        if timeout is not None and deadline is not None and time.monotonic() >= deadline - 0.05: return timed_out_result()
+        return ExecResult(machine.id, "error", error=exc, detail=_first_line(exc.message) or exc.message)
+    except subprocess.TimeoutExpired:
+        if timeout is not None: return timed_out_result()
+        raise
+def _finish_single_exec(result: ExecResult, timeout: Optional[float]) -> int:
+    if result.status == "interrupted":
+        err_line("%s: interrupted; killed the local ssh process group (the remote command may still be running)" % PROG)
+        err_line("next: check the remote runner; no local worktree, index, branch or HEAD was changed")
+        return 130
+    if result.status == "timeout":
+        for line in _exec_timeout_lines(result.machine_id, timeout or 0): err_line(line)
+        return 1
+    if result.status == "error":
+        if result.setup_remote: return 1
+        if result.error is not None: err_line(format_error(result.error))
+        else:
+            err_line("%s: error: [exec] %s" % (PROG, result.detail))
+            err_line("next: inspect the output above and retry; nothing local was changed")
+        return 1
+    assert result.status == "exit" and result.code is not None
+    if result.code != 0:
+        err_line("%s: error: [exec] command on machine '%s' exited with code %d" % (PROG, result.machine_id, result.code))
+        err_line("next: inspect the output above and retry; local index, branch and HEAD were not changed")
+    return int(result.code) if 0 <= result.code <= 255 else 1
+def _fallback_allowed_error(exc: RemotreeError) -> bool:
+    if isinstance(exc, UsageError): return False
+    if exc.gate in ("ssh", "push"): return True
+    if exc.gate == "machine":
+        if "no longer in REMOTREE_MACHINES" in exc.message: return False
+        return ("not reachable" in exc.message) or ("no configured machine is reachable" in exc.message)
+    return False
+def _fallback_to_local(argv: Sequence[str], repo: Repo, timeout: Optional[float], env_pairs: Sequence[Tuple[str, str]], reason: str) -> int:
+    reason = (reason or "remote execution is unavailable").replace("; not falling back to another machine", "")
+    warn_line("fallback-local: %s; running the command locally in the worktree instead" % reason)
+    sys.stderr.flush()
+    return _run_local_argv(argv, repo, timeout, env_pairs)
+def _cmd_exec(args: Any, repo: Repo) -> int:
+    argv = list(getattr(args, "argv", None) or [])
+    if not argv: raise UsageError("exec needs a command after `--`", hint="for example: `remotree exec -- pnpm test`", gate="exec")
+    machines_arg = list(getattr(args, "machines", None) or [])
+    if args.all and machines_arg: raise UsageError("--all and -m are mutually exclusive", hint="pass `-m <id>` (repeatable) or `--all`, not both", gate="exec")
+    if args.local and (machines_arg or args.all): raise UsageError("--local cannot be combined with -m or --all", hint="run either `remotree exec --local -- <argv>` or remote targets without --local", gate="exec")
+    fallback_local = bool(getattr(args, "fallback_local", False))
+    if fallback_local:
+        if args.all or len(machines_arg) > 1: raise UsageError("--fallback-local is only supported for a single remote target", hint="pass one -m <id> (or no -m) without --all; fan-out never falls back to local", gate="exec")
+        if args.local: raise UsageError("--fallback-local cannot be combined with --local", hint="--local already runs locally; drop --fallback-local", gate="exec")
+    if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0): raise UsageError("--timeout must be a positive number of seconds", hint="for example: `--timeout 30`")
+    env_pairs = _parse_exec_env(getattr(args, "env", None) or [])
+    if args.local: return _run_local_argv(argv, repo, args.timeout, env_pairs)
+    cfg = load_config(repo)
+    _print_config_warnings(cfg)
+    active = read_active(repo)
+    multi = False
+    source = ""
+    try:
+        if args.all:
+            machines = list(cfg.machines); multi = True
+        elif machines_arg:
+            seen = set(); machines = []
+            for machine_id in machines_arg:
+                machine = cfg.machine(machine_id)
+                if machine.id in seen: continue
+                seen.add(machine.id); machines.append(machine)
+            multi = len(machines) > 1
+        else:
+            sel = select_machine(cfg, active, None, allow_active_fallback=False)
+            machines = [sel.machine]; source = sel.source
+    except RemotreeError as exc:
+        if fallback_local and _fallback_allowed_error(exc):
+            return _fallback_to_local(argv, repo, args.timeout, env_pairs, _first_line(exc.message) or exc.message)
+        raise
+    snapshot = create_snapshot(repo)
+    if not multi:
+        err_line("machine: %s (source: %s)" % (machines[0].id, "explicit" if (args.all or machines_arg) else source))
+    err_line("snapshot: %s (runner %s)" % (snapshot.sha, snapshot.runner_key))
+    if snapshot.excluded:
+        warn_line("excluded %d untracked secret-like path(s) from the snapshot; tracked files are included" % len(snapshot.excluded))
+    sys.stderr.flush()
+    printer = _ExecPrinter(multi)
+    if not multi:
+        result = _exec_target(machines[0], cfg, repo, snapshot, argv, args.timeout, printer, [], threading.Lock(), env_pairs)
+        if fallback_local and result.status == "error" and result.error is not None and _fallback_allowed_error(result.error):
+            return _fallback_to_local(argv, repo, args.timeout, env_pairs, _first_line(result.error.message) or result.error.message)
+        return _finish_single_exec(result, args.timeout)
+    results: Dict[int, ExecResult] = {}
+    active_procs: List[subprocess.Popen] = []
+    proc_lock = threading.Lock()
+    def report_multi(result: ExecResult) -> None:
+        if result.status == "error":
+            if result.error is not None: printer.error(result.machine_id, result.error)
+            elif not result.setup_remote:
+                printer.line(result.machine_id, "%s: error: [exec] %s" % (PROG, result.detail))
+                printer.line(result.machine_id, "next: inspect the output above and retry; nothing local was changed")
+        elif result.status == "timeout":
+            for line in _exec_timeout_lines(result.machine_id, args.timeout or 0): printer.line(result.machine_id, line)
+        elif result.status == "interrupted":
+            printer.line(result.machine_id, "%s: interrupted; killed the local ssh process group (the remote command may still be running)" % PROG)
+    def worker(index: int, machine: Machine) -> None:
+        try:
+            result = _exec_target(machine, cfg, repo, snapshot, argv, args.timeout, printer, active_procs, proc_lock, env_pairs)
+        except BaseException as exc:  # keep other targets running; report as this target's failure
+            result = ExecResult(machine.id, "error", detail="unexpected error: %s" % exc)
+        report_multi(result)
+        results[index] = result
+    threads = []
+    for index, machine in enumerate(machines):
+        thread = threading.Thread(target=worker, args=(index, machine), daemon=True)
+        threads.append(thread); thread.start()
+    try:
+        for thread in threads: thread.join()
+    except KeyboardInterrupt:
+        with proc_lock: procs = list(active_procs)
+        for proc in procs: _kill_group(proc, force=True)
+        for thread in threads: thread.join(timeout=2.0)
+        err_line("%s: interrupted; killed local ssh process groups (remote commands may still be running)" % PROG)
+        err_line("next: check the remote runners; no local worktree, index, branch or HEAD was changed")
+        return 130
+    ordered = [results.get(index) or ExecResult(machines[index].id, "error", detail="no result") for index in range(len(machines))]
+    out_line("summary:")
+    for result in ordered:
+        if result.status == "exit": out_line("  %s: exit %d" % (result.machine_id, result.code if result.code is not None else 0))
+        elif result.status == "timeout": out_line("  %s: timeout (%ss)" % (result.machine_id, _format_gb(args.timeout or 0)))
+        elif result.status == "interrupted": out_line("  %s: interrupted" % result.machine_id)
+        else:
+            detail = result.detail
+            if result.error is not None: detail = _first_line(result.error.message) or result.error.message
+            out_line("  %s: error (%s)" % (result.machine_id, detail))
+    return 0 if all(result.status == "exit" and result.code == 0 for result in ordered) else 1
 def _git_non_ff_error(text: str) -> bool:
     lower = (text or "").lower()
     if "non-fast-forward" in lower or "fetch first" in lower: return True
@@ -1869,6 +2600,10 @@ class CleanupPlan:
     state_display: str = ""
     root_display: str = ""
     tree_symlink: bool = False
+    runners: List[Dict[str, Any]] = field(default_factory=list)
+    runner_targets: List[Dict[str, Any]] = field(default_factory=list)
+    foreign_runners: List[Dict[str, Any]] = field(default_factory=list)
+    lock_entries: List[Dict[str, Any]] = field(default_factory=list)
 def _cleanup_plan(cfg: Config, machine: Machine, active: Optional[Dict[str, Any]], branch: Optional[str], discard_dirty: bool, remove_repo: bool) -> Tuple[CleanupPlan, List[Tuple[str, str]]]:
     recs = remote_records(machine, cleanup_inspect_script(cfg, machine.id), timeout=120.0, gate="cleanup")
     plan = CleanupPlan( repo_path=first(recs, "git_dir") or "", repo_base=first(recs, "repo_base") or None, remove_repo=remove_repo, state_display=state_display(cfg.repo), root_display=first(recs, "root") or cfg.root_raw, )
@@ -1894,6 +2629,21 @@ def _cleanup_plan(cfg: Config, machine: Machine, active: Optional[Dict[str, Any]
     sessions_present = set(all_of(recs, "session"))
     tmux_ok = first(recs, "tmux_ok") == "1"
     plan.tree_symlink = plan.tree_symlink or any(wt["link"] for wt in worktrees)
+    if first(recs, "runner_tree_symlink") == "1": plan.blockers.append("a runner directory under the remote root is a symlink; cleanup refuses symlinked runner paths")
+    if first(recs, "lock_tree_symlink") == "1": plan.blockers.append("a lock directory under the remote root is a symlink; cleanup refuses symlinked lock paths")
+    for value in all_of(recs, "runner"):
+        parts = value.split(SEP)
+        if len(parts) < 6: continue
+        plan.runners.append({"path": parts[0], "key": parts[1], "state": parts[2], "link": parts[3] == "1", "locked": parts[4] == "1", "reason": parts[5]})
+    for value in all_of(recs, "foreign_runner"):
+        parts = value.split(SEP)
+        if len(parts) < 2: continue
+        plan.foreign_runners.append({"path": parts[0], "key": parts[1], "link": (len(parts) > 2 and parts[2] == "1")})
+    for value in all_of(recs, "lock"):
+        parts = value.split(SEP)
+        if len(parts) < 2: continue
+        key = parts[1][:-len(".lock")] if parts[1].endswith(".lock") else parts[1]
+        plan.lock_entries.append({"path": parts[0], "key": key})
     if branch is not None:
         found = [wt for wt in worktrees if wt["branch"] == branch]
         if not found:
@@ -1928,6 +2678,34 @@ def _cleanup_plan(cfg: Config, machine: Machine, active: Optional[Dict[str, Any]
     target_branches = {wt["branch"] for wt in plan.targets}
     plan.sessions = sorted(s for s in sessions_present if s in session_candidates)
     if plan.sessions and not tmux_ok: plan.warnings.append("tmux is not installed; sessions cannot be running")
+    scope_all = branch is None
+    runner_candidates = list(plan.runners) if scope_all else [r for r in plan.runners if r["key"] == branch]
+    candidate_keys = {r["key"] for r in runner_candidates}
+    for runner in runner_candidates:
+        if runner["link"] or runner["state"] != "owned":
+            reason = runner["reason"] or ("symlink in path" if runner["link"] else runner["state"])
+            plan.blockers.append("runner %s is not a safe tool-owned runner (%s); refusing to touch it" % (runner["path"], reason))
+            continue
+        if runner["locked"]:
+            plan.blockers.append("runner %s is busy (its lock is held); wait for the running command to finish, then rerun cleanup" % runner["path"])
+            continue
+        plan.runner_targets.append(runner)
+    for foreign in plan.foreign_runners:
+        if not (scope_all or foreign["key"] == branch): continue
+        if foreign["link"]:
+            plan.blockers.append("runner path %s is a symlink; refusing cleanup" % foreign["path"])
+        elif remove_repo:
+            plan.blockers.append("path %s under the runner directory is not a tool-owned runner; refusing --remove-repo while it exists" % foreign["path"])
+        else:
+            plan.skip_notes.append("runner path %s is not tool-owned; leaving it alone" % foreign["path"])
+    for lock in plan.lock_entries:
+        if scope_all:
+            if lock["key"] in candidate_keys: continue
+            plan.blockers.append("runner lock %s exists (a command may be running, or a stale lock remains); wait or remove it manually before cleanup" % lock["path"])
+        else:
+            if lock["key"] != branch: continue
+            if branch in candidate_keys: continue
+            plan.blockers.append("runner lock %s exists for branch '%s' (a command may be running, or a stale lock remains); wait or remove it manually before cleanup" % (lock["path"], branch))
     if remove_repo:
         if plan.repo_exists and not plan.repo_bare and not git_symlink: plan.blockers.append("remote path %s is not a bare git repo; refusing --remove-repo" % plan.repo_path)
         remaining = [wt for wt in worktrees if wt["branch"] not in target_branches or not wt["inroot"] or wt["rel"] != wt["branch"]]
@@ -2010,10 +2788,12 @@ def _cmd_cleanup(args: Any, repo: Repo) -> int:
             if wt.get("ignored"): detail += "; %d ignored entries removed" % wt["ignored"]
             plan_lines.append("force-remove dirty worktree %s (branch %s%s)" % (wt["path"], wt["branch"], detail))
         else: plan_lines.append("remove worktree %s (branch %s)" % (wt["path"], wt["branch"]))
+    for runner in plan.runner_targets: plan_lines.append("remove runner %s (disposable cache; ignored build caches are lost)" % runner["path"])
     for session in plan.sessions: plan_lines.append("kill tmux session %s (only that exact session)" % session)
     if plan.targets:
         plan_lines.append("prune stale worktree metadata in the bare repo")
         plan_lines.append("remove the empty worktree directory for this repo if it becomes empty")
+    if plan.runner_targets: plan_lines.append("remove empty runner and lock parent directories for this repo if they become empty")
     if args.remove_repo:
         if plan.repo_exists: plan_lines.append("remove bare repo %s" % plan.repo_path)
         else: plan_lines.append("bare repo already absent (%s)" % plan.repo_path)
@@ -2023,7 +2803,7 @@ def _cmd_cleanup(args: Any, repo: Repo) -> int:
         for blocker in plan.blockers: out_line("  - %s" % blocker)
         for warning in plan.warnings: out_line("warning: %s" % warning)
         out_line("blockers: %d; nothing was removed" % len(plan.blockers))
-        out_line("next: resolve the blocker(s) above and rerun `remotree cleanup`; no worktree, session, repo or state was changed")
+        out_line("next: resolve the blocker(s) above and rerun `remotree cleanup`; no worktree, session, runner, repo or state was changed")
         return 1
     for warning in plan.warnings: out_line("warning: %s" % warning)
     if not args.apply:
@@ -2043,7 +2823,8 @@ def _cmd_cleanup(args: Any, repo: Repo) -> int:
         out_line("next: selection returns to default/auto when a workspace is closed; nothing was changed")
         return 0
     target_branches = [wt["branch"] for wt in plan.targets]
-    apply_script = cleanup_apply_script(cfg, machine.id, target_branches, plan.sessions, bool(args.discard_dirty), bool(args.remove_repo))
+    target_runners = [runner["key"] for runner in plan.runner_targets]
+    apply_script = cleanup_apply_script(cfg, machine.id, target_branches, plan.sessions, bool(args.discard_dirty), bool(args.remove_repo), target_runners=target_runners, scope_branch=branch)
     proc, recs = ssh_exec(machine, apply_script, timeout=300.0, gate="cleanup")
     if proc.returncode != 0:
         err = first(recs, "error")
@@ -2068,6 +2849,7 @@ def _cmd_cleanup(args: Any, repo: Repo) -> int:
                 if wt.get("ignored"): out_line("discarded: %d ignored entries in %s were lost" % (wt["ignored"], wt["path"]))
     for name in all_of(recs, "session_killed"): out_line("killed session: %s" % name)
     for name in all_of(recs, "session_absent"): out_line("session already gone: %s" % name)
+    for name in all_of(recs, "runner_removed"): out_line("removed runner: %s (disposable cache; ignored build caches were lost)" % name)
     for gone in all_of(recs, "dir_removed"): out_line("removed empty directory: %s" % gone)
     for gone in all_of(recs, "repo_removed"): out_line("removed bare repo: %s" % gone)
     for gone in all_of(recs, "repo_absent"): out_line("bare repo already absent: %s" % gone)
@@ -2122,6 +2904,14 @@ def build_parser() -> argparse.ArgumentParser:
     _add_machine(p)
     p.add_argument("--timeout", metavar="N", type=float, default=None, help="local timeout in seconds (exit 1 if exceeded)")
     p.set_defaults(handler=_cmd_run)
+    p = sub.add_parser("exec", usage="%(prog)s [-m ID ...] [--all] [--local] [--timeout N] [--env KEY=VALUE ...] [--fallback-local] -- ARGV...", help="run argv on a snapshot of the local worktree (remote runners or --local)", description="Local-first remote execution. Snapshot the LOCAL working tree as a root commit without touching your index, branch or HEAD: tracked changes/deletions and untracked non-ignored files are included; ignored files and untracked secret-like files are excluded. The snapshot is pushed to the managed remote hub under refs/remotree/snapshots/<sha> and run in a warm per-branch runner (~/.remotree/runners/<repo>/<branch>) that is reset to the snapshot (ignored build caches persist). Streamed output rewrites the canonical remote runner path to the local worktree path (line-buffered) so file:line references point at local files. -m is repeatable; --all fans out to every configured machine in parallel with [id] prefixes and a summary; --local runs argv locally without a snapshot or SSH; --timeout applies per target; --env passes explicit variables to the command only (never forwarded by default, values never echoed); --fallback-local runs locally once if a single target is unreachable or the snapshot push fails before the command starts. No shell interpolation; no remote Python or daemon.")
+    p.add_argument("-m", "--machine", dest="machines", action="append", metavar="ID", default=None, help="target machine ID from REMOTREE_MACHINES (repeatable; overrides active/default/auto)")
+    p.add_argument("--all", action="store_true", help="run on every configured machine in parallel (fan-out with [id] prefixes and a summary)")
+    p.add_argument("--local", action="store_true", help="run argv locally in the worktree; no snapshot and no SSH (propagates the exact exit code)")
+    p.add_argument("--timeout", metavar="N", type=float, default=None, help="per-target timeout in seconds (exit 1 if exceeded; kills the local ssh process group)")
+    p.add_argument("--env", dest="env", action="append", metavar="KEY=VALUE", default=None, help="set an environment variable for the command only (repeatable; validated KEY; values are never echoed; applies to --local too)")
+    p.add_argument("--fallback-local", dest="fallback_local", action="store_true", help="single remote target only: if the machine is unreachable or the snapshot push fails before the command runs, run argv locally once with a warning")
+    p.set_defaults(handler=_cmd_exec)
     p = sub.add_parser("send", help="push a local ref to the remote tracking ref, then fast-forward the remote worktree", description="Requires the active workspace. Prechecks that the remote worktree is registered, on the " "workspace branch, clean and has no merge/rebase/cherry-pick/revert/bisect in progress. Pushes " "the local ref to refs/remotes/origin/<branch> (non-force, no delete/tags/prune), then runs " "merge --ff-only in the worktree. Never writes refs/heads/<branch> directly and never forces.")
     p.add_argument("--ref", metavar="REF", default=None, help="local ref to send (default: current local branch)")
     _add_machine(p)
@@ -2146,12 +2936,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     argv = list(argv)
     run_argv: Optional[List[str]] = None
     parse_argv = argv
-    if argv and argv[0] == "run" and "--" in argv:
+    verb = argv[0] if argv else ""
+    if verb in ("run", "exec") and "--" in argv:
         index = argv.index("--")
         parse_argv = argv[:index]
         run_argv = argv[index + 1:]
-    if argv and argv[0] == "run" and "--" not in argv and "-h" not in argv and "--help" not in argv:
-        sys.stderr.write("%s: error: [usage] run needs `--` before the command argv\n" "next: for example `remotree run -- pnpm test` or `remotree run feat-x -m dev-1 -- npm test`\n" % PROG)
+    if verb in ("run", "exec") and "--" not in argv and "-h" not in argv and "--help" not in argv:
+        if verb == "run": sys.stderr.write("%s: error: [usage] run needs `--` before the command argv\n" "next: for example `remotree run -- pnpm test` or `remotree run feat-x -m dev-1 -- npm test`\n" % PROG)
+        else: sys.stderr.write("%s: error: [usage] exec needs `--` before the command argv\nnext: for example `remotree exec -- pnpm test` or `remotree exec -m dev-1 -- cargo test`\n" % PROG)
         return 2
     parser = build_parser()
     try:
@@ -2159,14 +2951,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else 0
     command = args.command
-    if command == "run":
+    if command in ("run", "exec"):
         if run_argv is None:
-            usage = ("%s: error: [usage] run needs `--` before the command argv\n" "next: for example `remotree run -- pnpm test` or `remotree run feat-x -m dev-1 -- npm test`\n" % PROG)
+            if command == "run": usage = ("%s: error: [usage] run needs `--` before the command argv\n" "next: for example `remotree run -- pnpm test` or `remotree run feat-x -m dev-1 -- npm test`\n" % PROG)
+            else: usage = ("%s: error: [usage] exec needs `--` before the command argv\nnext: for example `remotree exec -- pnpm test` or `remotree exec -m dev-1 -- cargo test`\n" % PROG)
             sys.stderr.write(usage)
             return 2
         args.argv = run_argv
         if not args.argv:
-            sys.stderr.write("%s: error: [usage] run needs a command after `--`\nnext: for example `remotree run -- pnpm test`\n" % PROG)
+            if command == "run": sys.stderr.write("%s: error: [usage] run needs a command after `--`\nnext: for example `remotree run -- pnpm test`\n" % PROG)
+            else: sys.stderr.write("%s: error: [usage] exec needs a command after `--`\nnext: for example `remotree exec -- pnpm test`\n" % PROG)
             return 2
     repo: Optional[Repo] = None
     try:

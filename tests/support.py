@@ -58,6 +58,7 @@ class Harness:
         self.main = os.path.join(self.tmp, repo_name)
         self.local_home = os.path.join(self.tmp, "local-home")
         self.remote_home = os.path.join(self.tmp, remote_home_name)
+        self.remote_homes = {}
         self.bin_dir = os.path.join(self.tmp, "bin")
         for path in (self.main, self.local_home, self.remote_home, self.bin_dir, os.path.join(self.local_home, ".ssh")):
             os.makedirs(path, exist_ok=True)
@@ -125,8 +126,28 @@ class Harness:
     def remote_wt(self, branch):
         return os.path.join(self.remote_home, ".remotree", "worktrees", self.repo_name, branch)
 
-    def remote_git_dir(self):
-        return os.path.join(self.remote_home, ".remotree", self.repo_name + ".git")
+    def add_machine_home(self, machine_id):
+        """Give a machine ID its own fake remote HOME (for multi-machine fan-out)."""
+        path = os.path.join(self.tmp, "remote-home-" + machine_id)
+        os.makedirs(path, exist_ok=True)
+        self.remote_homes[machine_id] = path
+        self.env["FAKE_REMOTE_HOMES"] = json.dumps(self.remote_homes)
+        return path
+
+    def remote_home_for(self, machine="dev-1"):
+        return self.remote_homes.get(machine, self.remote_home)
+
+    def remote_git_dir(self, machine="dev-1"):
+        return os.path.join(self.remote_home_for(machine), ".remotree", self.repo_name + ".git")
+
+    def runner_dir(self, key, machine="dev-1"):
+        return os.path.join(self.remote_home_for(machine), ".remotree", "runners", self.repo_name, key)
+
+    def lock_dir(self, key, machine="dev-1"):
+        return os.path.join(self.remote_home_for(machine), ".remotree", "locks", self.repo_name, key + ".lock")
+
+    def remote_wt_for(self, branch, machine="dev-1"):
+        return os.path.join(self.remote_home_for(machine), ".remotree", "worktrees", self.repo_name, branch)
 
     def state_file(self):
         return os.path.join(self.main, ".git", "remotree", "active.json")
@@ -177,8 +198,8 @@ class Harness:
     def git(self, *args, cwd=None):
         return _run_git(args, cwd=cwd or self.main)
 
-    def remote_git(self, cwd, *args):
-        env = {"HOME": self.remote_home}
+    def remote_git(self, cwd, *args, home=None):
+        env = {"HOME": home or self.remote_home}
         return _run_git(args, cwd=cwd, env=env)
 
     def local_commit(self, branch, name="file.txt", content="change\n", message="change"):
@@ -205,8 +226,8 @@ class Harness:
         proc = _run_git(["show-ref", "--verify", "--quiet", "refs/heads/" + branch], cwd=self.main, check=False)
         return proc.returncode == 0
 
-    def ref_sha(self, ref, cwd=None, remote=False):
-        env = {"HOME": self.remote_home} if remote else None
+    def ref_sha(self, ref, cwd=None, remote=False, home=None):
+        env = {"HOME": home or self.remote_home} if remote else None
         proc = _run_git(["rev-parse", "--verify", "--quiet", ref], cwd=cwd or self.main, env=env, check=False)
         return proc.stdout.strip() if proc.returncode == 0 else None
 
