@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "remotree"
+version = "0.1.0"
+description = "Git worktrees on any SSH box - no daemon, no containers, no runtime."
+readme = { file = "README.md", content-type = "text/markdown" }
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "minhlucvan" }]
+keywords = ["git", "worktree", "ssh", "remote", "agents", "cli"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS :: MacOS X",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Version Control :: Git",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/minhlucvan/remotree"
+Repository = "https://github.com/minhlucvan/remotree"
+Issues = "https://github.com/minhlucvan/remotree/issues"
+
+[project.scripts]
+remotree = "remotree:main"
+
+[tool.setuptools]
+py-modules = ["remotree"]

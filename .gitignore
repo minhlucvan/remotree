@@ -1,0 +1,12 @@
+# Local configuration: machine addresses and settings. Never commit.
+.env
+.env.*
+!.env.example
+
+# Python build and test artifacts
+__pycache__/
+*.pyc
+.pytest_cache/
+dist/
+build/
+*.egg-info/
