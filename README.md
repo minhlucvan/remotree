@@ -144,14 +144,20 @@ refs travel — uncommitted work stays where it was made (a dirty local tree is 
 - **`open`** seeds or updates `<base>` from `--from` (first use: current local branch; later:
   local `<base>` unless overridden), pushing `refs/heads/<base>` and `refs/remotes/origin/<base>`
   in one non-force push, then creates the worktree from `origin/<base>` with `--no-track` or
-  attaches an existing branch. Base updates are fast-forward only; a base checked out in a
-  worktree is refused; existing worktrees are never moved or rebased.
+  attaches an existing branch. Base updates are fast-forward only and pushed with `--atomic` (an
+  ordered fallback reports partial state on old git); a base checked out in a worktree is refused;
+  a workspace cannot be the base branch (`open main` is refused unless `--base` names another
+  base); existing worktrees are never moved or rebased. The bare repo is marked
+  `remotree.managed=true`; an unmanaged bare repo at the path is never adopted or removed.
 - **`send`** pushes your local ref to remote `refs/remotes/origin/<branch>`, then `git merge
   --ff-only` in the remote worktree. Dirty or in-progress trees are refused; non-FF stops with a
   hint to `bring`, reconcile yourself and send again. It never writes `refs/heads/<branch>`.
+  Git failures fail closed (a broken worktree is named before any divergence message), and a
+  remote hook rejection is reported as a remote rejection, not as a non-fast-forward.
 - **`bring`** fetches remote `refs/heads/<branch>` into local
-  `refs/remotes/remotree/<machine>/<branch>` and reports old and new SHA; it never merges, resets,
-  checks out or deletes a local branch. Review with `git show`/`git log`, then integrate yourself.
+  `refs/remotes/remotree/<machine>/<branch>` (`--no-tags`) and reports old and new SHA; it never
+  merges, resets, checks out or deletes a local branch. Review with `git show`/`git log`, then
+  integrate yourself.
 - **Base drift is yours:** merge or rebase in the remote worktree and `send`/`bring` as usual; no
   `base` command in v0.1.
 - **Never automatic:** merge, rebase, stash, commit, clean, branch deletion, force push/fetch,
@@ -168,21 +174,22 @@ command's exit code through (a timeout is `1`). Errors name the failed gate and 
 
 | Command | Flags | What it does | Mutates |
 | --- | --- | --- | --- |
-| `setup` | `[--apply]` | Validate `.env`, show machines and alias state; with `--apply` write managed SSH aliases and the `Include` (one-time backup, conflict check). Local only, no remote call. | `~/.ssh/config`, `~/.config/remotree/ssh_config` |
+| `setup` | `[--apply]` | Validate `.env`, show machines and alias state; with `--apply` write managed SSH aliases and the `Include` (one-time backup, conflict check; matching explicit user `Host <id>` blocks are kept). Local only, no remote call. | `~/.ssh/config`, `~/.config/remotree/ssh_config` |
 | `status` | `[-m ID] [--json]` | Local machines and active workspace; remote readiness: ssh, disk, git, tmux, agent binary, bare repo, worktrees, sessions. Read-only. | nothing |
-| `open` | `[branch] [-m ID] [--from REF] [--base NAME]` | Make a workspace current: ensure the bare repo (seed/update base), create or attach the worktree, write active state. Branch defaults to the current local branch; idempotent; fast-forward only. | remote bare repo/worktree, local state |
-| `enter` | `[branch] [-m ID] [--shell \| --agent CMD] [--print]` | Start or attach a tmux session in the workspace running a shell or `REMOTREE_AGENT`/`--agent`. TTY attaches; non-TTY or `--print` ensures the session and prints the exact attach command instead of hanging. | tmux session |
-| `run` | `[branch] [-m ID] [--timeout N] -- ARGV...` | Run explicit argv in the workspace, stream combined output, propagate the exit code. No shell interpolation; no tmux needed. | whatever the command does |
-| `send` | `[--ref REF] [-m ID]` | Push a local ref to remote `refs/remotes/origin/<branch>`, then fast-forward the remote worktree. Refuses dirty/in-progress; non-FF stops; never writes `refs/heads/<branch>`. | remote refs + worktree |
-| `bring` | `[branch] [-m ID]` | Fetch remote `refs/heads/<branch>` to local `refs/remotes/remotree/<machine>/<branch>`. | local refs only |
+| `open` | `[branch] [-m ID] [--from REF] [--base NAME]` | Make a workspace current: ensure the bare repo (seed/update base), create or attach the worktree, write active state. Branch defaults to the current local branch; cannot be the base branch; idempotent; fast-forward only. | remote bare repo/worktree, local state |
+| `enter` | `[branch] [-m ID] [--shell \| --agent CMD] [--print]` | Start or attach a tmux session in the workspace running a shell or `REMOTREE_AGENT`/`--agent`. TTY attaches; non-TTY or `--print` ensures the session and prints the exact `ssh -t <id> ...` attach command instead of hanging (if the alias is not ready it tells you to run `setup --apply`; no raw address is printed). | tmux session |
+| `run` | `[branch] [-m ID] [--timeout N] -- ARGV...` | Run explicit argv in the workspace, stream combined output, propagate the exit code. No shell interpolation; no tmux needed. Enforces the same root/symlink/worktree/ownership guards as `enter`; Ctrl-C exits 130 and kills the local ssh group (the remote command may continue). | whatever the command does |
+| `send` | `[--ref REF] [-m ID]` | Push a local ref to remote `refs/remotes/origin/<branch>`, then fast-forward the remote worktree. Refuses dirty/in-progress and fails closed on git errors; non-FF stops; never writes `refs/heads/<branch>`. | remote refs + worktree |
+| `bring` | `[branch] [-m ID]` | Fetch remote `refs/heads/<branch>` to local `refs/remotes/remotree/<machine>/<branch>` (`--no-tags`). | local refs only |
 | `close` | `[--stop]` | Clear the active workspace; `--stop` kills only the active workspace's tmux session. Offline-safe and idempotent; leaves worktree, branch and repo. | local state (+ tmux) |
-| `cleanup` | `[branch] [-m ID] [--remove-repo] [--discard-dirty] [--apply]` | Remove tool-owned worktrees, tmux sessions and local active state for this repo on that machine (or one workspace with `[branch]`); preview by default. Needs an explicit or active machine; never auto-selects. | remote tool-owned paths/tmux, local state |
+| `cleanup` | `[branch] [-m ID] [--remove-repo] [--discard-dirty] [--apply]` | Remove tool-owned worktrees, tmux sessions and local active state for this repo on that machine (or one workspace with `[branch]`); preview by default. Dirty, ignored-file, broken or in-progress worktrees block unless `--discard-dirty --apply`; unmanaged repos are refused. Needs an explicit or active machine; never auto-selects. | remote tool-owned paths/tmux, local state |
 
 - `-m`/`--machine ID` works on machine-contacting commands; with no active workspace, a workspace
   command without `[branch]` says to `open` first. `cleanup` never auto-probes.
 - **Selection:** explicit `-m` always wins and never falls back; else the active workspace's
-  machine (unreachable fails; removed from `.env` → warn and auto-select); else `REMOTREE_DEFAULT`
-  (unreachable fails); else the first machine that answers. ID and source are printed;
+  machine (unreachable fails); else `REMOTREE_DEFAULT` (unreachable fails); else the first machine
+  that answers. If the active machine was removed from `.env`, `open`/`send`/`bring`/`enter`/`run`
+  refuse unless `-m` is given; only `status` warns and falls back. ID and source are printed;
   `status --json` carries them.
 - **Active state:** `.git/remotree/active.json` in the main repo's git common dir (`0600`),
   `{machine, branch, worktree, base, opened_at}` — no address or secret; never tracked or synced;
@@ -234,18 +241,24 @@ One writer per branch. Never force, clean or commit `.env`. Ask the owner before
   `--discard-dirty`/`--remove-repo` need `--apply`. No `sudo`, `apt`, global git config or writes
   to other projects, caches or `/tmp`.
 - **Never destroy unbacked work; fast-forward or stop.** `cleanup` removes clean worktrees only.
-  Dirty or in-progress ones block unless `--discard-dirty --apply` (which warns what is lost);
-  locked worktrees always block. Branches stay unless `--remove-repo`, which needs no `[branch]`
-  and runs only after worktrees are gone; removing a worktree never deletes its branch.
-  `send`/`bring`/`open` never force, reset, clean or delete; divergence stops with a next step.
+  Dirty, ignored-file (`.env`, build caches), broken or in-progress ones block unless
+  `--discard-dirty --apply` (which warns what is lost); locked worktrees always block. Branches
+  stay unless `--remove-repo`, which needs no `[branch]` and runs only after worktrees are gone;
+  removing a worktree never deletes its branch. `send`/`bring`/`open` never force, reset, clean or
+  delete; divergence stops with a next step.
 - **SSH, quoting, privacy.** `setup` backs up `~/.ssh/config` once, preserves content, never
-  duplicates the `Include`, removes stale aliases and stops on `ssh -G` conflicts; no
-  `IdentityFile`, no `-A`; `BatchMode=yes` means host keys must already be known. Local commands
-  are explicit argv (`shell=True` never used); remote commands are one quoted `bash -s` script;
-  `run` passes argv as a quoted array; IDs, branches, repo keys, root and paths are validated.
-  `.env` is never printed, synced or committed; only `REMOTREE_*` keys are read, and other keys
-  never reach argv. `status` prints no addresses (`setup` shows yours); credentials are never
-  provisioned or forwarded.
+  duplicates the `Include`, removes stale aliases and stops on `ssh -G` conflicts; a matching
+  explicit user `Host <id>` block (e.g. with `Port`/`ProxyJump`/`ProxyCommand`) is kept and
+  excluded from the managed file, and generic `Host *` defaults do not conflict. When the alias
+  resolves to the expected host/user, every transport uses `<id>` so those options apply;
+  otherwise it falls back to the `.env` address. No `IdentityFile`, no `-A`; `BatchMode=yes`
+  means host keys must already be known. Local commands are explicit argv (`shell=True` never
+  used); remote commands are one quoted `bash -s` script; `run` passes argv as a quoted array;
+  IDs, branches (including rejecting `@{-1}`), repo keys, root and paths are validated; paths are
+  canonicalized so a symlinked remote home does not break worktree identity, and symlinks below
+  the root are refused. `.env` is never printed, synced or committed; only `REMOTREE_*` keys are
+  read, and other keys never reach argv. `status` prints no addresses (`setup` shows yours);
+  credentials are never provisioned or forwarded.
 - **Disk, shared box, exit codes.** `status` reports free space; `open`/`run` warn below
   `REMOTREE_MIN_FREE_GB` (default 2 GiB, warning only); nothing is auto-deleted. Sessions are
   prefixed `remotree-<repo>-<machine>-<branch>`; only one exact session is killed (no `pkill`); no
@@ -278,7 +291,10 @@ One writer per branch. Never force, clean or commit `.env`. Ask the owner before
   absolute paths, or `enter --shell` (a login shell), for tools installed there.
 - **Unverified surfaces.** A real `enter --agent` session, interactive TTY attach, auto-selection
   on a loaded host, remote homes with spaces, macOS remotes, DSH Execution Host and remote skill
-  discovery still need a recorded smoke; [docs/smoke.md](docs/smoke.md) lists what ran.
+  discovery still need a recorded smoke; [docs/smoke.md](docs/smoke.md) lists what ran. An
+  ordered (non-atomic) base push fallback for old git is implemented and reported but not
+  exercised against an old remote; a worktree broken between `send`'s precheck and merge is not
+  directly simulated.
 
 ## Why not X
 

@@ -96,6 +96,11 @@ direct git-over-SSH seed/send/bring, `run`, the active-state lifecycle, `cleanup
    `Include` in `~/.ssh/config`, so `ssh <id>` works for humans and for tools that discover
    concrete SSH aliases (DSH Execution Host derives `ssh-<id>` handles). Blocks set `HostName`,
    `User` and keepalive only: no `IdentityFile`, no `-A`.
+   A matching explicit user `Host <id>` block (for example with `Port`, `ProxyJump` or
+   `ProxyCommand`) is kept and excluded from the managed file, and generic `Host *` defaults do
+   not count as conflicts. When the alias resolves to the expected hostname and user, all
+   transport (`ssh`, git push/fetch, `run`, attach, close) uses `<id>` so those options apply;
+   otherwise it falls back to the address in `.env`.
 6. **`send` folds in the remote fast-forward; `bring` is refs-only.** `send` pushes a local ref
    to remote `refs/remotes/origin/<branch>` and then `git merge --ff-only` in the worktree. It
    never writes `refs/heads/<branch>`, so it cannot move a checked-out branch under the
@@ -104,10 +109,12 @@ direct git-over-SSH seed/send/bring, `run`, the active-state lifecycle, `cleanup
    branch deletion. That boundary is why this is not a git mirror.
 7. **Cleanup gates.** `cleanup` requires an explicit `-m` or an active workspace and never
    auto-probes a machine for teardown. It previews without `--apply`, removes only tool-owned
-   worktrees (dirty/in-progress need `--discard-dirty`; locked always block) and this repo's tmux
-   sessions, keeps branches, and removes the bare repo only with `--remove-repo --apply` and no
-   `[branch]`. Paths stay under `REMOTREE_ROOT`; roots like `/`, `$HOME` or shallow, and symlinks,
-   are refused.
+   worktrees (dirty, ignored-file, broken or in-progress need `--discard-dirty`; locked always
+   block) and this repo's tmux sessions, keeps branches, and removes the bare repo only with
+   `--remove-repo --apply` and no `[branch]`. Paths stay under `REMOTREE_ROOT`; roots like `/`,
+   `$HOME` or shallow, and symlinks are refused; remote home/root paths are canonicalized so a
+   symlinked home does not break worktree identity. A bare repo is removed or adopted only if it
+   carries `remotree.managed=true`, written when remotree initializes it.
 8. **`run` stays.** It was the remote tool call the agent loop actually used: a thin "exec argv
    in this workspace", with no shell interpolation — not a snapshot, bundle or remote-exec platform.
 9. **No `--here`.** The CLI runs on the control machine; an agent already inside a remote worktree
@@ -122,12 +129,14 @@ All transfers are direct git over SSH; the remote bare repo has no `origin`. Onl
 travel; uncommitted work stays where it was made.
 
 - **`open`** ensures `~/.remotree/<repo>.git` (bare init, local `user.name`/`user.email` copied
-  in, require local identity), seeds or updates `<base>` with `--from` (first use: current local
-  branch; later: local `<base>` unless overridden) by pushing `refs/heads/<base>` and
-  `refs/remotes/origin/<base>` in one non-force push, then creates
-  `worktrees/<repo>/<branch>` from `origin/<base>` with `--no-track` or attaches an existing
-  branch. It reuses a registered worktree for the same branch (idempotent), never
-  resets/forces/prunes/removes, and refuses a checked-out base or an unregistered existing path.
+  in, require local identity, `remotree.managed=true`), seeds or updates `<base>` with `--from`
+  (first use: current local branch; later: local `<base>` unless overridden) by pushing
+  `refs/heads/<base>` and `refs/remotes/origin/<base>` with `--atomic` (ordered fallback with a
+  partial-state report), then creates `worktrees/<repo>/<branch>` from `origin/<base>` with
+  `--no-track` or attaches an existing branch. A workspace cannot be the base branch; `open main`
+  is refused unless `--base` differs. It reuses a registered worktree for the same branch
+  (idempotent), never resets/forces/prunes/removes, and refuses a checked-out base, an
+  unregistered existing path, or an unmanaged bare repo.
 - **`send`** requires the remote worktree to be registered, on `<branch>`, clean and with no
   merge/rebase/cherry-pick/revert/bisect in progress. It pushes `<ref>` (default: current local
   branch) to `refs/remotes/origin/<branch>` with an explicit refspec, no force, delete, tags or

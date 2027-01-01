@@ -38,6 +38,27 @@ the end.
 The local active state was already empty after `close`, so `cleanup` had nothing to clear. The
 remote `~/.remotree` directory remained as an empty directory, as designed.
 
+## Second smoke after the review fixes
+
+After the independent review and its fixes (27 tests), a second throwaway repo was run through the
+main loop on the same box with the final code:
+
+```text
+setup --apply
+open feat --from main -m <id>
+run -m <id> -- git log --oneline -1
+send -m <id>                         # local commit, fast-forwarded remote worktree
+run -m <id> -- git ... commit ...    # remote commit (after the box's allowed-email config)
+bring -m <id>                        # local review ref created
+close --stop                         # no tmux session was running; state cleared
+cleanup -m <id> --apply --remove-repo
+```
+
+All steps succeeded; `cleanup` reported `local state: no active state` and removed the worktree,
+empty directories and bare repo. `enter --print` was exercised in the first smoke; the second did
+not start a tmux shell. The remote was still shared with an unrelated build (load varied, roughly
+10–25), so every command used `-m <id>`.
+
 ## Not exercised on the real machine
 
 - **Auto-selection under load.** The default machine probe uses a 15-second budget. The shared box
@@ -60,7 +81,7 @@ remote `~/.remotree` directory remained as an empty directory, as designed.
 
 ```text
 PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -v
-Ran 20 tests in 27.475s
+Ran 27 tests in 42.729s
 OK
 ```
 

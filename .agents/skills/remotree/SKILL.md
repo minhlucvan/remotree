@@ -27,7 +27,8 @@ disagrees with this skill.
 - Use only flags shown by `remotree --help`. There is no GitHub push, toolchain install or
   remote Python/daemon to ask for.
 - On a non-TTY, `enter` does not attach: it ensures the tmux session and prints the attach
-  command. Report that command; never claim you are attached when you are not.
+  command (always using `ssh -t <id>`; if the alias is not ready it says to run `setup --apply`).
+  Report that command; never claim you are attached when you are not.
 - Auto-selection probes each machine briefly. On a busy or slow host the probe can time out;
   pass `-m <id>` (from the `.env` list) instead of guessing or retrying in a loop.
 
@@ -39,22 +40,28 @@ disagrees with this skill.
   `enter` and `close`.
 - Explicit `-m <id>` or `[branch]` overrides; with no active workspace, workspace commands need a
   branch (the error says to `open` first). `cleanup` uses `-m` or the active machine, never auto-probes.
+- If the active machine was removed from `.env`, `open`/`send`/`bring`/`enter`/`run` refuse unless
+  you pass `-m <id>`; do not assume a silent fallback. Only `status` warns and falls back.
 
 ## Daily loop
 
 1. `remotree status` — read-only: machines, active workspace, remote readiness and disk; check first.
 2. `remotree open <branch> --from <ref>` — select the branch; seeds or updates the base with
    `--from` (first use: current local branch; later: local `<base>` unless overridden), then
-   creates or attaches the worktree. Idempotent; never resets an existing worktree.
+   creates or attaches the worktree. Idempotent; never resets an existing worktree. A workspace
+   cannot be the base branch: `open main` is refused unless `--base` names another base.
 3. `remotree run -- <argv...>` — run a build/test command in the workspace; optional
    `--timeout N`. Explicit argv only, no shell interpolation. `run` is a non-login bash: tools on
-   a login-only PATH (`~/.local/bin`, nvm) need absolute paths or `enter`.
+   a login-only PATH (`~/.local/bin`, nvm) need absolute paths or `enter`. It applies the same
+   root/symlink/worktree guards as `enter`; Ctrl-C exits 130 and may leave the remote command
+   running.
 4. `remotree enter --agent <cmd>` or `--shell` — shell or agent in tmux; `--print` forces the
    non-hanging print form.
 5. `remotree send [--ref <ref>]` — local commits to the remote worktree. Fast-forward only;
    refuses a dirty or in-progress remote tree; never writes the remote branch ref directly.
 6. `remotree bring [branch]` — remote branch to local `refs/remotes/remotree/<machine>/<branch>`.
-   It never merges or checks out; review with `git log`/`git show`, then integrate yourself.
+   It uses `--no-tags` and never merges or checks out; review with `git log`/`git show`, then
+   integrate yourself.
 7. `remotree close --stop` — leave the workspace; worktree and branch stay on the remote.
 
 ## Setup and teardown
@@ -64,7 +71,8 @@ disagrees with this skill.
   concrete `Host` aliases. Preview without `--apply`; that integration is not verified end to end here.
 - Retire a temporary machine only on the owner's word, after bringing back anything worth
   keeping: `remotree cleanup -m <id> --apply --remove-repo`. Preview first without `--apply`;
-  dirty worktrees need `--discard-dirty --apply`; locked ones always block; `--remove-repo` takes
-  no branch and only runs after worktrees are gone.
+  dirty, ignored-file (`.env`, caches) or broken worktrees need `--discard-dirty --apply`; locked
+  ones always block; `--remove-repo` takes no branch and only runs after worktrees are gone.
+  Unmanaged bare repos are never adopted or removed.
 - When anything is unclear, stop and report: machine, branch, what ran, exit codes, SHAs, and
   what you did not do.

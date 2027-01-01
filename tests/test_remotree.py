@@ -6,7 +6,9 @@ Run with: PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -v
 
 import json
 import os
+import select
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -16,6 +18,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from support import (  # noqa: E402
+    REMOTREE_PY,
     REPO_ROOT,
     TESTS_DIR,
     RemotreeTest,
@@ -165,6 +168,46 @@ class TestMachineSelection(RemotreeTest):
         self.assertEqual((doc["machine"], doc["selected"]), ("dev-2", "auto"))
 
 
+    def test_base_branch_refused_and_removed_active_machine_refuses_mutations(self):
+        # M2: a workspace must not check out the base branch; the default open workflow stays safe
+        refused = self.h.run("open", "main")
+        self.assert_fail(refused)
+        self.assertIn("[workspace]", refused.stderr)
+        self.assertIn("base branch", refused.stderr)
+        self.assertIn("--base", refused.stderr)
+        self.assertFalse(os.path.exists(self.h.remote_wt("main")))
+        self.assertFalse(os.path.exists(self.h.state_file()))
+        opened = self.open_ws("feat-x")  # --from main
+        self.assertIn("base: main", opened.stdout)
+        self.assertIn("worktree: ~/.remotree/worktrees/demo/feat-x (created", opened.stdout)
+        # a different base lets the base-named branch be a workspace (the hint's --base path)
+        alternative = self.h.run("open", "main", "--base", "develop", "--from", "main")
+        self.assert_ok(alternative)
+        self.assertIn("base: develop", alternative.stdout)
+        self.assertIn("worktree: ~/.remotree/worktrees/demo/main (attached", alternative.stdout)
+        # M5: active machine removed from .env -> active-bound mutations refuse unless -m is given
+        self.h.write_env("REMOTREE_MACHINES=dev-2=owner@dev-2.example.invalid\nREMOTREE_DEFAULT=dev-2\n")
+        for args in (("send",), ("enter",), ("run", "--", "echo", "hi"), ("bring",), ("open", "feat-y")):
+            with self.subTest(args=args):
+                result = self.h.run(*args)
+                self.assert_fail(result)
+                self.assertIn("[machine]", result.stderr)
+                self.assertIn("no longer in REMOTREE_MACHINES", result.stderr)
+                self.assertIn("-m", result.stderr)
+                self.assertIn("left unchanged", result.stderr)
+        self.assertEqual(json.loads(read_text(self.h.state_file()))["machine"], "dev-1")
+        # explicit -m is accepted by the gates
+        explicit = self.h.run("enter", "-m", "dev-2", "--print")
+        self.assert_ok(explicit)
+        self.assertIn("machine: dev-2 (source: explicit)", explicit.stdout)
+        # non-mutating status keeps the warn-and-fallback behaviour
+        status = self.h.run("status", "--json")
+        self.assert_ok(status)
+        doc = json.loads(status.stdout)
+        self.assertEqual((doc["machine"], doc["selected"]), ("dev-2", "default"))
+        self.assertTrue(any("no longer in REMOTREE_MACHINES" in w for w in doc["warnings"]))
+
+
 class TestSetup(RemotreeTest):
     def _user_config(self):
         return os.path.join(self.h.local_home, ".ssh", "config")
@@ -251,6 +294,72 @@ class TestSetup(RemotreeTest):
         self.assertEqual(read_text(self._user_config() + ".remotree.bak"), original)
 
 
+    def test_host_star_defaults_equals_syntax_and_alias_transport(self):
+        user_config = self._user_config()
+        managed = self._managed()
+        # M6: generic Host * defaults are not a conflict; the managed Host block is prepended and wins
+        with open(user_config, "w", encoding="utf-8") as handle:
+            handle.write("Host *\n    User some-default\n    ServerAliveInterval 10\n")
+        first = self.h.run("setup", "--apply")
+        self.assert_ok(first)
+        self.assertIn("Host dev-1", read_text(managed))
+        resolved = subprocess.run(["ssh", "-G", "dev-1"], env=self.h.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertIn("hostname dev-1.example.invalid", resolved.stdout)
+        self.assertIn("user owner", resolved.stdout)
+        # L9: Host=name / HostName=value / User=value equals syntax is parsed for conflict detection
+        with open(user_config, "w", encoding="utf-8") as handle:
+            handle.write("Host=dev-1\n    HostName=other.example.invalid\n    User=someone\n")
+        conflict = self.h.run("setup", "--apply")
+        self.assert_fail(conflict)
+        self.assertIn("conflict", (conflict.stdout + conflict.stderr).lower())
+        self.assertIn("Host dev-1", read_text(managed))
+        # HIGH4 + L9 + user-owned alias: an explicit matching Host dev-1 with Port/ProxyJump is kept,
+        # setup does not shadow it (managed excludes dev-1), Include= is recognised, and transport uses
+        # the alias target so those SSH options are honoured.
+        original = ("Include=~/.config/remotree/ssh_config\n"
+                    "Host dev-1\n"
+                    "    HostName=dev-1.example.invalid\n"
+                    "    User=owner\n"
+                    "    Port=2222\n"
+                    "    ProxyJump=jump.example.invalid\n"
+                    "Host *\n"
+                    "    ServerAliveInterval=10\n")
+        with open(user_config, "w", encoding="utf-8") as handle:
+            handle.write(original)
+        second = self.h.run("setup", "--apply")
+        self.assert_ok(second)
+        self.assertNotIn("Host dev-1", read_text(managed))
+        self.assertEqual(read_text(user_config), original)
+        resolved = subprocess.run(["ssh", "-G", "dev-1"], env=self.h.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        for needle in ("hostname dev-1.example.invalid", "user owner", "port 2222", "proxyjump jump.example.invalid"):
+            self.assertIn(needle, resolved.stdout)
+        self.h.clear_ssh_log()
+        status = self.h.run("status", "--json")
+        self.assert_ok(status)
+        self.open_ws("feat-x")
+        self.assert_ok(self.h.run("run", "--", "bash", "-c", "echo alias-ok"))
+        self.assert_ok(self.h.run("enter", "--print"))
+        self.h.local_commit("feat-x", name="local.txt", content="one\n")
+        self.assert_ok(self.h.run("send", "--ref", "feat-x"))
+        self.assert_ok(self.h.run("bring", "feat-x"))
+        self.assert_ok(self.h.run("close", "--stop"))
+        transport = [call for call in self.h.ssh_calls() if call.get("kind") in ("probe", "script", "git", "attach")]
+        self.assertTrue(transport)
+        for call in transport:
+            self.assertEqual(call["target"], "dev-1", "expected alias target for %s, got %r" % (call.get("kind"), call["target"]))
+        # fallback: without a matching alias, transport uses the .env address, which status never prints
+        self.h.clear_ssh_log()
+        clean_home = os.path.join(self.h.tmp, "clean-home")
+        os.makedirs(clean_home, exist_ok=True)
+        fallback = self.h.run("status", "--json", env={"HOME": clean_home})
+        self.assert_ok(fallback)
+        self.assertNotIn("owner@dev-1.example.invalid", fallback.stdout)
+        transport = [call for call in self.h.ssh_calls() if call.get("kind") in ("probe", "script", "git", "attach")]
+        self.assertTrue(transport)
+        for call in transport:
+            self.assertEqual(call["target"], "owner@dev-1.example.invalid")
+
+
 class TestOpen(RemotreeTest):
     def _config(self, key):
         return self.h.remote_git(self.h.remote_git_dir(), "config", "--get", key).stdout.strip()
@@ -291,6 +400,13 @@ class TestOpen(RemotreeTest):
         self.assertIn("base: main (up to date", again.stdout)
         self.assertEqual(self.h.ref_sha("refs/heads/feat-x", cwd=git_dir, remote=True), remote_tip)
         self.assertEqual(self.h.remote_git(wt, "rev-parse", "HEAD").stdout.strip(), remote_tip)
+        # M3: if refs/remotes/origin/<base> is missing, the atomic base push recreates both refs
+        self.h.remote_git(git_dir, "update-ref", "-d", "refs/remotes/origin/main")
+        self.assertIsNone(self.h.ref_sha("refs/remotes/origin/main", cwd=git_dir, remote=True))
+        repaired = self.h.run("open", "feat-x")
+        self.assert_ok(repaired)
+        self.assertEqual(self.h.ref_sha("refs/remotes/origin/main", cwd=git_dir, remote=True), main_sha)
+        self.assertEqual(self.h.ref_sha("refs/heads/main", cwd=git_dir, remote=True), main_sha)
         # branch with '/' creates a nested worktree directory
         nested = self.h.run("open", "feat/nested", "--from", "main", env={"REMOTREE_MIN_FREE_GB": "999999999"})
         self.assert_ok(nested)
@@ -298,7 +414,7 @@ class TestOpen(RemotreeTest):
         self.assertIn("low disk space", nested.stderr)
         self.assertTrue(os.path.isdir(self.h.remote_wt("feat/nested")))
         # branch/base validation is a usage error; a missing seed ref is a blocker
-        for bad in ("bad branch", "bad..branch"):
+        for bad in ("bad branch", "bad..branch", "@{-1}"):
             with self.subTest(bad=bad):
                 invalid = self.h.run("open", bad, "--from", "main")
                 self.assertEqual(invalid.returncode, 2)
@@ -331,22 +447,42 @@ class TestOpen(RemotreeTest):
         self.assertIn("cleanup feat/nested", checked.stderr)
         self.assertFalse(os.path.exists(self.h.remote_wt("feat-y")))
         self.assertFalse(os.path.exists(self.h.state_file()) and json.loads(read_text(self.h.state_file()))["branch"] == "feat-y")
-        # a non-fast-forward base update is refused without force
+        # a non-fast-forward base update is refused without force, and the atomic push updates neither ref:
+        # refs/heads/main is advanced out of band (C) while refs/remotes/origin/main stays at A; local main is
+        # rewritten to B (a descendant of A, not of C), so without --atomic origin/main would move to B.
         old_main = self.h.ref_sha("refs/heads/main", cwd=git_dir, remote=True)
+        self.h.git("checkout", "-q", "-b", "oob", old_main)
+        with open(os.path.join(self.h.main, "oob.txt"), "w", encoding="utf-8") as handle:
+            handle.write("out of band\n")
+        self.h.git("add", "oob.txt")
+        self.h.git("commit", "-q", "-m", "out-of-band base move")
+        oob = self.h.git("rev-parse", "HEAD").stdout.strip()
+        self.h.git("push", "-q", git_dir, "%s:refs/heads/main" % oob)
         self.h.git("checkout", "-q", "main")
+        self.h.git("reset", "-q", "--hard", old_main)
         with open(os.path.join(self.h.main, "rewrite.txt"), "w", encoding="utf-8") as handle:
             handle.write("rewritten\n")
         self.h.git("add", "rewrite.txt")
-        self.h.git("commit", "-q", "--amend", "--no-edit")
+        self.h.git("commit", "-q", "-m", "local base rewrite")
         self.assertNotEqual(self.h.git("rev-parse", "main").stdout.strip(), old_main)
         non_ff = self.h.run("open", "feat-w")
         self.assert_fail(non_ff)
         self.assertIn("[base update]", non_ff.stderr)
         self.assertIn("not a fast-forward", non_ff.stderr)
         self.assertIn("open never force-pushes", non_ff.stderr)
+        self.assertIn("atomic", non_ff.stderr)
         self.assertFalse(os.path.exists(self.h.remote_wt("feat-w")))
-        self.assertEqual(self.h.ref_sha("refs/heads/main", cwd=git_dir, remote=True), old_main)
+        self.assertEqual(self.h.ref_sha("refs/heads/main", cwd=git_dir, remote=True), oob)
         self.assertEqual(self.h.ref_sha("refs/remotes/origin/main", cwd=git_dir, remote=True), old_main)
+        # L2: --from refs/heads/foo/bar records the full branch name as base (fresh repo key)
+        self.h.git("checkout", "-q", "-b", "topic/l2")
+        self.h.write_env({"REMOTREE_MACHINES": "dev-1=owner@dev-1.example.invalid", "REMOTREE_REPO_NAME": "l2key"})
+        l2 = self.h.run("open", "feat-from-ref", "--from", "refs/heads/topic/l2")
+        self.assert_ok(l2)
+        self.assertIn("base: topic/l2", l2.stdout)
+        l2_git_dir = os.path.join(self.h.remote_home, ".remotree", "l2key.git")
+        self.assertEqual(self.h.remote_git(l2_git_dir, "config", "--get", "remotree.base").stdout.strip(), "topic/l2")
+        self.assertTrue(os.path.isdir(os.path.join(self.h.remote_home, ".remotree", "worktrees", "l2key", "feat-from-ref")))
         # a symlinked bare-repo path is refused before any clobber
         outside = os.path.join(self.h.tmp, "outside")
         os.makedirs(outside, exist_ok=True)
@@ -392,6 +528,34 @@ class TestOpen(RemotreeTest):
         self.assertTrue(os.path.isdir(self.h.remote_wt("side")))
 
 
+    def test_unmanaged_bare_repo_is_refused_by_open_status_and_cleanup(self):
+        git_dir = self.h.remote_git_dir()
+        os.makedirs(os.path.dirname(git_dir), exist_ok=True)
+        self.h.remote_git(self.h.remote_home, "init", "--bare", "-q", git_dir)
+        status = self.h.run("status", "--json")
+        self.assert_ok(status)
+        doc = json.loads(status.stdout)
+        self.assertTrue(doc["remote"]["repo"]["exists"] and doc["remote"]["repo"]["bare"])
+        self.assertFalse(doc["remote"]["repo"]["managed"])
+        self.assertTrue(any("not managed" in w for w in doc["warnings"]))
+        opened = self.h.run("open", "feat-x", "--from", "main")
+        self.assert_fail(opened)
+        self.assertIn("[repo]", opened.stderr)
+        self.assertIn("did not create", opened.stderr)
+        self.assertIn("remotree.managed", opened.stderr)
+        self.assertFalse(os.path.exists(self.h.remote_wt("feat-x")))
+        self.assertFalse(os.path.exists(self.h.state_file()))
+        self.assertEqual(self.h.remote_git(git_dir, "for-each-ref").stdout.strip(), "")
+        cleanup = self.h.run("cleanup", "-m", "dev-1", "--apply", "--remove-repo")
+        self.assert_fail(cleanup)
+        self.assertIn("blockers:", cleanup.stdout)
+        self.assertIn("not managed by remotree", cleanup.stdout)
+        self.assertTrue(os.path.isdir(git_dir))
+        ran = self.h.run("run", "feat-x", "--", "echo", "hi")
+        self.assert_fail(ran)
+        self.assertIn("not managed by remotree", ran.stdout)
+
+
 class TestEnter(RemotreeTest):
     def test_enter_modes_attach_and_agent(self):
         self.h.add_env(REMOTREE_AGENT="claude --model x")
@@ -412,7 +576,7 @@ class TestEnter(RemotreeTest):
         attaches = [call for call in self.h.ssh_calls() if call.get("kind") == "attach"]
         self.assertEqual(len(attaches), 1)
         self.assertTrue(attaches[0]["tty"])
-        self.assertEqual(attaches[0]["target"], "owner@dev-1.example.invalid")
+        self.assertEqual(attaches[0]["target"], "dev-1")
         self.assertIn("tmux attach -t =%s" % session, attaches[0]["command"])
         # --shell and --agent choose the session command; a forgotten session can be recreated
         self.h.forget_tmux_session(session)
@@ -425,13 +589,15 @@ class TestEnter(RemotreeTest):
         self.assertEqual(self.h.tmux_sessions()[session]["command"], "exec bash -lc 'codex --foo'")
         for info in self.h.tmux_sessions().values():
             self.assertNotIn("dangerously-skip-permissions", info["command"] or "")
-        # without setup aliases the printed command uses the explicit address
+        # without a ready alias, the printed command still uses the alias name and points to setup --apply;
+        # the raw address is never printed
         clean_home = os.path.join(self.h.tmp, "clean-home")
         os.makedirs(clean_home, exist_ok=True)
         no_alias = self.h.run("enter", "--print", env={"HOME": clean_home})
         self.assert_ok(no_alias)
-        self.assertIn("attach: ssh -t owner@dev-1.example.invalid 'tmux attach -t =%s'" % session, no_alias.stdout)
+        self.assertIn("attach: ssh -t dev-1 'tmux attach -t =%s'" % session, no_alias.stdout)
         self.assertIn("setup --apply", no_alias.stdout)
+        self.assertNotIn("owner@dev-1.example.invalid", no_alias.stdout + no_alias.stderr)
         conflict = self.h.run("enter", "--shell", "--agent", "x")
         self.assertEqual(conflict.returncode, 2)
         self.assertIn("either --shell or --agent", conflict.stderr)
@@ -500,6 +666,40 @@ class TestRun(RemotreeTest):
         self.assert_ok(explicit)
         self.assertIn("explicit-ok", explicit.stdout)
         self.assertIn("(source: default)", explicit.stderr)
+        # L10: Ctrl-C kills the local ssh process group and exits 130 with a note that remote work may continue
+        proc = subprocess.Popen([sys.executable, "-S", "-B", REMOTREE_PY, "run", "feat-x", "--", "bash", "-c", "echo started; sleep 5"],
+                                cwd=self.h.main, env=self.h.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+        ready, _, _ = select.select([proc.stdout], [], [], 10)
+        self.assertTrue(ready, "run did not start before SIGINT")
+        first_line = proc.stdout.readline()
+        self.assertIn("started", first_line)
+        interrupted_at = time.monotonic()
+        proc.send_signal(signal.SIGINT)
+        rest, err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 130, "stdout=%r stderr=%r" % (rest, err))
+        self.assertLess(time.monotonic() - interrupted_at, 5.0)
+        self.assertIn("killed the local ssh process group", err)
+        self.assertIn("may still be running", err)
+        # HIGH2: a plain non-worktree directory is refused (and untouched), like enter
+        plain = os.path.join(self.h.remote_home, ".remotree", "worktrees", "demo", "plain")
+        os.makedirs(plain, exist_ok=True)
+        marker = os.path.join(plain, "marker.txt")
+        with open(marker, "w", encoding="utf-8") as handle:
+            handle.write("keep\n")
+        plain_run = self.h.run("run", "plain", "--", "bash", "-c", "echo RAN-PLAIN")
+        self.assert_fail(plain_run)
+        self.assertIn("no remote worktree", plain_run.stdout)
+        self.assertNotIn("RAN-PLAIN", plain_run.stdout)
+        self.assertEqual(read_text(marker), "keep\n")
+        # HIGH2: a symlinked worktree path is refused by run (path/symlink guard)
+        real_wt = self.h.remote_wt("feat-x")
+        moved = os.path.join(self.h.tmp, "moved-wt")
+        shutil.move(real_wt, moved)
+        os.symlink(moved, real_wt)
+        sym_run = self.h.run("run", "feat-x", "--", "bash", "-c", "echo RAN-SYMLINK")
+        self.assert_fail(sym_run)
+        self.assertIn("symlink", sym_run.stdout + sym_run.stderr)
+        self.assertNotIn("RAN-SYMLINK", sym_run.stdout)
 
 
 class TestSend(RemotreeTest):
@@ -583,6 +783,46 @@ class TestSend(RemotreeTest):
         self.assertEqual(self.h.ref_sha("refs/remotes/origin/feat-x", cwd=git_dir, remote=True), c4)
         self.assertEqual(self.h.remote_git(wt, "rev-parse", "HEAD").stdout.strip(), c2)
         self.assertEqual(self.h.git("rev-parse", "feat-x").stdout.strip(), c5)
+        # L8: a push rejected by a remote hook is reported as a remote rejection, not as a non-fast-forward.
+        # Move local feat-x back onto c4 so the push is a fast-forward and only the hook can reject it.
+        hook = os.path.join(git_dir, "hooks", "pre-receive")
+        with open(hook, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\necho 'policy says no' >&2\nexit 1\n")
+        os.chmod(hook, 0o755)
+        self.h.git("checkout", "-q", "feat-x")
+        self.h.git("reset", "-q", "--hard", c4)
+        with open(os.path.join(self.h.main, "third.txt"), "w", encoding="utf-8") as handle:
+            handle.write("hook test\n")
+        self.h.git("add", "third.txt")
+        self.h.git("commit", "-q", "-m", "hook test")
+        c6 = self.h.git("rev-parse", "HEAD").stdout.strip()
+        hook_rejected = self.h.run("send")
+        self.assert_fail(hook_rejected)
+        text3 = hook_rejected.stdout + hook_rejected.stderr
+        self.assertIn("[send]", text3)
+        self.assertNotIn("not a fast-forward", text3)
+        self.assertIn("pre-receive hook declined", text3)
+        self.assertIn("nothing was forced", text3)
+        self.assertEqual(self.h.ref_sha("refs/remotes/origin/feat-x", cwd=git_dir, remote=True), c4)
+        self.assertEqual(self.h.remote_git(wt, "rev-parse", "HEAD").stdout.strip(), c2)
+        self.assertEqual(self.h.git("rev-parse", "feat-x").stdout.strip(), c6)
+        # M1: a broken worktree (.git pointer) is reported as broken, never as a divergence; cleanup blocks
+        with open(os.path.join(wt, ".git"), "w", encoding="utf-8") as handle:
+            handle.write("gitdir: /nonexistent/remotree-broken-worktree\n")
+        broken = self.h.run("send")
+        self.assert_fail(broken)
+        text4 = broken.stdout + broken.stderr
+        self.assertIn("broken", text4)
+        self.assertNotIn("diverged", text4)
+        self.assertNotIn("could not fast-forward", text4)
+        self.assertEqual(self.h.ref_sha("refs/remotes/origin/feat-x", cwd=git_dir, remote=True), c4)
+        self.assertTrue(os.path.isdir(wt))
+        cleanup_broken = self.h.run("cleanup", "-m", "dev-1", "--apply")
+        self.assert_fail(cleanup_broken)
+        self.assertIn("blockers:", cleanup_broken.stdout)
+        self.assertIn("broken", cleanup_broken.stdout)
+        self.assertTrue(os.path.isdir(wt))
+        self.assertTrue(os.path.exists(self.h.state_file()))
 
 
 class TestBring(RemotreeTest):
@@ -590,6 +830,8 @@ class TestBring(RemotreeTest):
         self.open_ws("feat-x")
         wt = self.h.remote_wt("feat-x")
         remote_tip = self.h.remote_commit(wt, name="remote.txt", content="one\n")
+        # L1: a tag on the remote commit must not be auto-followed by bring
+        self.h.remote_git(self.h.remote_git_dir(), "tag", "smoke-tag", remote_tip)
         main_before = self.h.git("rev-parse", "main").stdout.strip()
         result = self.h.run("bring")
         self.assert_ok(result)
@@ -599,6 +841,7 @@ class TestBring(RemotreeTest):
         self.assertIn("status: created", result.stdout)
         self.assertEqual(self.h.ref_sha("refs/remotes/remotree/dev-1/feat-x"), remote_tip)
         self.assertFalse(self.h.local_branch_exists("feat-x"))
+        self.assertIsNone(self.h.ref_sha("refs/tags/smoke-tag"), "bring must not fetch remote tags")
         self.assertEqual(self.h.git("rev-parse", "main").stdout.strip(), main_before)
         self.assertEqual(self.h.git("status", "--porcelain").stdout.strip(), "")
         again = self.h.run("bring")
@@ -655,6 +898,39 @@ class TestClose(RemotreeTest):
         self.assert_ok(offline)
         self.assertIn("warning:", offline.stdout)
         self.assertIn("cleared local state only", offline.stdout)
+        self.assertFalse(os.path.exists(self.h.state_file()))
+        self.assertTrue(os.path.isdir(self.h.remote_wt("feat-x")))
+
+
+class TestCloseUnlinkFailure(RemotreeTest):
+    def test_close_reports_state_unlink_failure(self):
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root can unlink inside a read-only directory")
+        self.open_ws("feat-x")
+        state_dir = os.path.dirname(self.h.state_file())
+        # normal state, but the state directory cannot be written: close must fail, not claim success
+        os.chmod(state_dir, 0o500)
+        try:
+            failed = self.h.run("close")
+            self.assert_fail(failed)
+            self.assertIn("could not remove active state", failed.stderr)
+            self.assertTrue(os.path.exists(self.h.state_file()))
+        finally:
+            os.chmod(state_dir, 0o700)
+        # unreadable state that also cannot be unlinked: report the failure and return 1
+        with open(self.h.state_file(), "w", encoding="utf-8") as handle:
+            handle.write("{not valid json")
+        os.chmod(state_dir, 0o500)
+        try:
+            corrupt = self.h.run("close")
+            self.assert_fail(corrupt)
+            self.assertIn("could NOT be removed", corrupt.stdout)
+            self.assertTrue(os.path.exists(self.h.state_file()))
+        finally:
+            os.chmod(state_dir, 0o700)
+        recovered = self.h.run("close")
+        self.assert_ok(recovered)
+        self.assertIn("unreadable and was removed", recovered.stdout)
         self.assertFalse(os.path.exists(self.h.state_file()))
         self.assertTrue(os.path.isdir(self.h.remote_wt("feat-x")))
 
@@ -719,6 +995,43 @@ class TestCleanup(RemotreeTest):
         noop = self.h.run("cleanup", "-m", "dev-1", "--apply")
         self.assert_ok(noop)
         self.assertIn("nothing to remove", noop.stdout)
+        self.assertIn("no active state", noop.stdout)
+
+    def test_cleanup_blocks_ignored_files_and_prunes_nested_parents(self):
+        self.open_ws("feat/nested")
+        wt = self.h.remote_wt("feat/nested")
+        with open(os.path.join(wt, ".env"), "w", encoding="utf-8") as handle:
+            handle.write("LOCAL_SECRET=value\n")
+        # normal porcelain is clean, but the ignored file must block cleanup preview and apply
+        self.assertEqual(self.h.remote_git(wt, "status", "--porcelain").stdout.strip(), "")
+        preview = self.h.run("cleanup", "-m", "dev-1")
+        self.assert_fail(preview)
+        self.assertIn("blockers:", preview.stdout)
+        self.assertIn("ignored", preview.stdout)
+        self.assertIn("1 ignored entries", preview.stdout)
+        self.assertTrue(os.path.isdir(wt))
+        self.assertTrue(os.path.exists(self.h.state_file()))
+        no_apply = self.h.run("cleanup", "-m", "dev-1", "--apply")
+        self.assert_fail(no_apply)
+        self.assertTrue(os.path.isdir(wt))
+        discard_preview = self.h.run("cleanup", "-m", "dev-1", "--discard-dirty")
+        self.assert_ok(discard_preview)
+        self.assertIn("force-remove dirty worktree", discard_preview.stdout)
+        self.assertIn("ignored work is lost", discard_preview.stdout)
+        self.assertIn("1 ignored entries", discard_preview.stdout)
+        self.assertTrue(os.path.isdir(wt))
+        applied = self.h.run("cleanup", "-m", "dev-1", "--discard-dirty", "--apply")
+        self.assert_ok(applied)
+        self.assertIn("removed worktree: ~/.remotree/worktrees/demo/feat/nested (branch feat/nested)", applied.stdout)
+        self.assertIn("discarded: 1 ignored entries", applied.stdout)
+        self.assertFalse(os.path.exists(wt))
+        self.assertFalse(os.path.exists(os.path.join(self.h.remote_home, ".remotree", "worktrees", "demo", "feat")),
+                         "empty nested branch parent dir must be pruned")
+        self.assertFalse(os.path.exists(os.path.join(self.h.remote_home, ".remotree", "worktrees")))
+        self.assertFalse(os.path.exists(self.h.state_file()))
+        self.assertTrue(os.path.isdir(self.h.remote_git_dir()))
+        self.assertEqual(self.h.ref_sha("refs/heads/feat/nested", cwd=self.h.remote_git_dir(), remote=True),
+                         self.h.git("rev-parse", "main").stdout.strip())
 
     def test_cleanup_remove_repo_owns_only_its_root_paths(self):
         self.open_ws("feat-x")
@@ -849,6 +1162,38 @@ class TestStatus(RemotreeTest):
         self.assertTrue(any("low disk" in w for w in doc["warnings"]))
 
 
+class TestSymlinkedRemoteHome(RemotreeTest):
+    harness_kwargs = {"symlink_remote_home": True}
+
+    def test_symlinked_home_is_canonicalized_for_open_send_run_and_cleanup(self):
+        first = self.open_ws("feat-x")
+        self.assertNotIn("already checked out", first.stderr)
+        again = self.h.run("open", "feat-x")
+        self.assert_ok(again)
+        self.assertIn("worktree: ~/.remotree/worktrees/demo/feat-x (existing", again.stdout)
+        got = self.h.run("run", "--", "bash", "-c", "pwd")
+        self.assert_ok(got)
+        self.assertEqual(os.path.realpath(got.stdout.strip()), os.path.realpath(self.h.remote_wt("feat-x")))
+        c1 = self.h.local_commit("feat-x", name="local.txt", content="one\n")
+        sent = self.h.run("send", "--ref", "feat-x")
+        self.assert_ok(sent)
+        self.assertEqual(self.h.ref_sha("refs/remotes/origin/feat-x", cwd=self.h.remote_git_dir(), remote=True), c1)
+        self.assertEqual(self.h.remote_git(self.h.remote_wt("feat-x"), "rev-parse", "HEAD").stdout.strip(), c1)
+        status = self.h.run("status", "--json")
+        self.assert_ok(status)
+        doc = json.loads(status.stdout)
+        self.assertEqual([w["branch"] for w in doc["remote"]["worktrees"]], ["feat-x"])
+        self.assertTrue(doc["remote"]["repo"]["managed"])
+        preview = self.h.run("cleanup", "-m", "dev-1")
+        self.assert_ok(preview)
+        self.assertIn("remove worktree", preview.stdout)
+        applied = self.h.run("cleanup", "-m", "dev-1", "--apply")
+        self.assert_ok(applied)
+        self.assertFalse(os.path.exists(self.h.remote_wt("feat-x")))
+        self.assertTrue(os.path.isdir(self.h.remote_git_dir()))
+        self.assertFalse(os.path.exists(self.h.state_file()))
+
+
 class TestRepoGuards(RemotreeTest):
     def test_privacy_guard_and_no_bytecode(self):
         needles = ["/" + "Users" + "/", "/" + "home" + "/"]
@@ -884,6 +1229,43 @@ class TestRepoGuards(RemotreeTest):
         self.assertEqual(ignored.returncode, 1, ".env.example must not be gitignored")
         ignored_env = subprocess.run(["git", "check-ignore", "-q", ".env"], cwd=REPO_ROOT)
         self.assertEqual(ignored_env.returncode, 0, ".env must be gitignored")
+
+    def test_transport_timeout_and_missing_ssh_are_distinguished(self):
+        import importlib.util
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location("remotree_under_test", REMOTREE_PY)
+        rt = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = rt
+        spec.loader.exec_module(rt)
+        machine = rt.Machine(id="dev-1", user="owner", host="dev-1.example.invalid")
+        # a missing local executable is "not found on PATH"
+        with self.assertRaises(rt.RemotreeError) as ctx:
+            rt.run_local(["remotree-no-such-local-tool-xyz"])
+        self.assertEqual(ctx.exception.gate, "local tools")
+        self.assertIn("not found on PATH", ctx.exception.message)
+        # a local subprocess timeout propagates as TimeoutExpired, not as a missing tool
+        with self.assertRaises(subprocess.TimeoutExpired):
+            rt.run_local([sys.executable, "-c", "import time; time.sleep(0.5)"], timeout=0.05)
+        with mock.patch.object(rt, "run_local", side_effect=subprocess.TimeoutExpired(["ssh"], 1)):
+            with self.assertRaises(rt.RemotreeError) as ctx:
+                rt.ssh_exec(machine, "true")
+            self.assertEqual(ctx.exception.gate, "ssh")
+            self.assertIn("timed out", ctx.exception.message)
+            self.assertNotIn("not found", ctx.exception.message)
+            values, error = rt.ssh_g("dev-1")
+            self.assertIsNone(values)
+            self.assertIn("timed out", error)
+            results, _ = [], None
+            self.assertEqual(rt.machine_target(machine), "owner@dev-1.example.invalid")
+        missing = rt.RemotreeError("`ssh` was not found on PATH", hint="install", gate="local tools")
+        with mock.patch.object(rt, "run_local", side_effect=missing):
+            with self.assertRaises(rt.RemotreeError) as ctx:
+                rt.ssh_exec(machine, "true")
+            self.assertEqual(ctx.exception.gate, "ssh")
+            self.assertIn("not found on PATH", ctx.exception.message)
+            with self.assertRaises(rt.RemotreeError) as ctx2:
+                rt.ssh_g("dev-1")
+            self.assertIn("not found on PATH", ctx2.exception.message)
 
     def test_outside_git_repo_is_a_clear_error(self):
         scratch = os.path.join(self.h.tmp, "scratch")

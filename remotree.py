@@ -9,7 +9,6 @@ import sys
 sys.dont_write_bytecode = True
 import argparse
 import datetime
-import fnmatch
 import getpass
 import hashlib
 import json
@@ -93,8 +92,6 @@ def run_local(argv: Sequence[str], *, input_text: Optional[str] = None, cwd: Opt
         return subprocess.run( list(argv), input=input_text, cwd=cwd, env=env if env is not None else _local_env(), text=True, encoding="utf-8", errors="replace", stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, )
     except FileNotFoundError:
         raise RemotreeError( "`%s` was not found on PATH" % argv[0], hint="install %s (remotree needs python3, git and an OpenSSH client locally), then retry" % argv[0], gate="local tools", )
-    except subprocess.TimeoutExpired:
-        raise RemotreeError( "local command `%s` timed out after %ss" % (" ".join(argv[:2]), timeout), hint="check the local tool and retry", gate="local tools", )
 def git_local(args: Sequence[str], *, cwd: Optional[str] = None, check: bool = True, gate: str = "git") -> subprocess.CompletedProcess:
     proc = run_local(["git"] + list(args), cwd=cwd)
     if check and proc.returncode != 0:
@@ -296,13 +293,13 @@ def _print_config_warnings(cfg: Config, stream: str = "stderr") -> None:
         else: warn_line(warning)
 # --- active state: <git common dir>/remotree/active.json (0600, dir 0700) ---
 def _branch_looks_valid(repo: Repo, name: str) -> bool:
-    if not name or name.startswith("-") or name == "HEAD": return False
+    if not name or name.startswith("-") or name in ("HEAD", "@") or "@{" in name: return False
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in name): return False
     proc = git_local(["check-ref-format", "--branch", name], cwd=repo.toplevel, check=False)
     return proc.returncode == 0
 def validate_branch(repo: Repo, name: Optional[str], gate: str = "branch") -> str:
     if name is None or name == "": raise UsageError("missing branch name", hint="pass a branch name such as feat-x", gate=gate)
-    if not _branch_looks_valid(repo, name): raise UsageError( "invalid branch name %r" % name, hint="branch names follow `git check-ref-format --branch` (e.g. feat-x, feat/x); " "they must not start with '-' or contain '..'", gate=gate, )
+    if not _branch_looks_valid(repo, name): raise UsageError( "invalid branch name %r" % name, hint="branch names follow `git check-ref-format --branch` (e.g. feat-x, feat/x); " "they must not start with '-', contain '..', or use @{...} shorthand", gate=gate, )
     return name
 def read_active(repo: Repo) -> Optional[Dict[str, Any]]:
     path = state_path(repo)
@@ -352,13 +349,28 @@ def clear_active(repo: Repo) -> bool:
 # --- machine selection and SSH transport ---
 _PROBE_CACHE: Dict[str, bool] = {}
 _HOME_CACHE: Dict[str, str] = {}
+_TARGET_CACHE: Dict[str, str] = {}
 @dataclass(frozen=True)
 class Selected:
     machine: Machine
     source: str  # explicit | active | default | auto
+def machine_target(machine: Machine) -> str:
+    """SSH/git target: the alias <id> when ssh -G resolves it to the expected host/user.
+
+    Honours Port/ProxyJump/ProxyCommand from the alias; falls back to the .env
+    address when no matching alias is configured (or ssh -G fails).
+    """
+    target = _TARGET_CACHE.get(machine.id)
+    if target: return target
+    target = machine.address
+    values, error = ssh_g(machine.id)
+    if not error and values and values.get("hostname", "").casefold() == machine.host.casefold() and values.get("user", "") == machine.user:
+        target = machine.id
+    _TARGET_CACHE[machine.id] = target
+    return target
 def probe_machine(machine: Machine, timeout: float = 15.0) -> bool:
     if machine.address in _PROBE_CACHE: return _PROBE_CACHE[machine.address]
-    argv = ["ssh"] + PROBE_OPTIONS + [machine.address, "true"]
+    argv = ["ssh"] + PROBE_OPTIONS + [machine_target(machine), "true"]
     try:
         proc = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
         ok = proc.returncode == 0
@@ -368,7 +380,7 @@ def probe_machine(machine: Machine, timeout: float = 15.0) -> bool:
         ok = False
     _PROBE_CACHE[machine.address] = ok
     return ok
-def select_machine(cfg: Config, active: Optional[Dict[str, Any]], explicit: Optional[str], warnings: Optional[List[str]] = None) -> Selected:
+def select_machine(cfg: Config, active: Optional[Dict[str, Any]], explicit: Optional[str], warnings: Optional[List[str]] = None, allow_active_fallback: bool = True) -> Selected:
     if explicit: return Selected(cfg.machine(explicit), "explicit")
     if active and active.get("machine"):
         active_id = active["machine"]
@@ -376,6 +388,8 @@ def select_machine(cfg: Config, active: Optional[Dict[str, Any]], explicit: Opti
             machine = cfg.machine(active_id)
             if probe_machine(machine): return Selected(machine, "active")
             raise RemotreeError( "machine '%s' for the active workspace is not reachable" % active_id, hint="fix SSH to it (check the address in .env and that its host key is known, or run " "`remotree setup --apply`), or pass -m <id>; the active workspace was left unchanged", gate="machine", )
+        if not allow_active_fallback:
+            raise RemotreeError( "active workspace machine '%s' is no longer in REMOTREE_MACHINES" % active_id, hint="pass -m <id> to retarget this command explicitly, or `remotree close` and reopen the workspace; the active workspace was left unchanged", gate="machine", )
         message = "active workspace machine '%s' is no longer in REMOTREE_MACHINES; continuing with default/auto selection" % active_id
         if warnings is not None: warnings.append(message)
         else: warn_line(message)
@@ -395,7 +409,7 @@ def _ssh_failure(machine: Machine, proc: subprocess.CompletedProcess, hint: Opti
     detail = _first_line(_redact(machine, proc.stderr or proc.stdout)) or "connection failed"
     return RemotreeError( "ssh to machine '%s' failed: %s" % (machine.id, detail), hint=hint or ("check that the host key is already known and `ssh -o BatchMode=yes %s true` works; " "run `remotree setup --apply` for aliases, or pass -m <other>" % machine.id), gate="ssh", )
 def ssh_exec(machine: Machine, script: str, timeout: float = 120.0, gate: str = "remote") -> Tuple[subprocess.CompletedProcess, List[Tuple[str, str]]]:
-    argv = ["ssh"] + SSH_OPTIONS + [machine.address, "bash", "-s"]
+    argv = ["ssh"] + SSH_OPTIONS + [machine_target(machine), "bash", "-s"]
     try:
         proc = run_local(argv, input_text=script, timeout=timeout)
     except RemotreeError as exc:
@@ -431,7 +445,7 @@ def all_of(recs: Sequence[Tuple[str, str]], key: str) -> List[str]:
     return [value for rec_key, value in recs if rec_key == key]
 def remote_home(machine: Machine) -> str:
     if machine.id in _HOME_CACHE: return _HOME_CACHE[machine.id]
-    recs = remote_records(machine, _sh_preamble() + 'emit home "$HOME"\n', timeout=30.0, gate="remote env")
+    recs = remote_records(machine, _sh_preamble() + 'HOME="$(canon_path "$HOME")"\nemit home "$HOME"\n', timeout=30.0, gate="remote env")
     home = first(recs, "home") or ""
     if not home.startswith("/") or any(ord(ch) < 32 or ord(ch) == 127 for ch in home): raise RemotreeError( "could not determine the remote home directory on machine '%s'" % machine.id, hint="check that ssh runs bash on the remote and that $HOME is an absolute path", gate="remote env", )
     home = home.rstrip("/") or "/"
@@ -442,7 +456,7 @@ def expand_root_abs(root_raw: str, home: str) -> str:
     if root_raw.startswith("~/"): return home.rstrip("/") + "/" + root_raw[2:]
     return root_raw
 def git_url(machine: Machine, abs_path: str) -> str:
-    return "%s:%s" % (machine.address, abs_path)
+    return "%s:%s" % (machine_target(machine), abs_path)
 def git_ssh_env() -> Dict[str, str]:
     env = _local_env()
     env["GIT_SSH_COMMAND"] = " ".join(shlex.quote(part) for part in (["ssh"] + SSH_OPTIONS))
@@ -509,9 +523,11 @@ def user_ssh_target() -> str:
     path = user_ssh_path()
     if os.path.islink(path): return os.path.realpath(path)
     return path
-def render_managed(machines: Sequence[Machine]) -> str:
+def render_managed(machines: Sequence[Machine], exclude: Sequence[str] = ()) -> str:
     lines = [ "# Managed by remotree. Generated from .env by `remotree setup --apply`.", "# Do not edit by hand; rerun `remotree setup --apply` after changing the machine list.", "# One concrete Host block per machine; no IdentityFile and no agent forwarding.", "", ]
-    for machine in machines: lines.extend([ "Host %s" % machine.id, "    HostName %s" % machine.host, "    User %s" % machine.user, "    ServerAliveInterval 30", "    ServerAliveCountMax 4", "", ])
+    for machine in machines:
+        if machine.id in exclude: continue
+        lines.extend([ "Host %s" % machine.id, "    HostName %s" % machine.host, "    User %s" % machine.user, "    ServerAliveInterval 30", "    ServerAliveCountMax 4", "", ])
     return "\n".join(lines)
 def include_line() -> str:
     home = _home()
@@ -522,10 +538,20 @@ def include_line() -> str:
 def _ssh_tokens(line: str) -> List[str]:
     stripped = line.strip()
     if not stripped or stripped.startswith("#"): return []
-    try:
-        return shlex.split(stripped, comments=True)
-    except ValueError:
-        return stripped.split()
+    try: tokens = shlex.split(stripped, comments=True)
+    except ValueError: tokens = stripped.split()
+    if not tokens: return []
+    # OpenSSH accepts "Keyword value", "Keyword=value" and (in practice) "Keyword = value".
+    first = tokens[0]
+    if "=" in first and not first.startswith("="):
+        key, value = first.split("=", 1)
+        tokens = ([key, value] if value else [key]) + tokens[1:]
+    elif len(tokens) >= 2 and tokens[1] == "=":
+        tokens = [tokens[0]] + tokens[2:]
+    elif len(tokens) >= 2 and tokens[1].startswith("="):
+        rest = tokens[1][1:]
+        tokens = [tokens[0]] + ([rest] if rest else []) + tokens[2:]
+    return tokens
 def _include_candidates(token: str, home: str) -> List[str]:
     import glob
     text = token.strip().strip('"')
@@ -611,20 +637,18 @@ def ssh_g(machine_id: str) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
         parts = line.strip().split(None, 1)
         if len(parts) == 2 and parts[0].lower() in ("hostname", "user"): values.setdefault(parts[0].lower(), parts[1].strip())
     return values, None
-def _hostline_matches(patterns: Sequence[str], name: str) -> bool:
-    positive = False
-    for pattern in patterns:
-        negated = pattern.startswith("!")
-        pat = pattern[1:] if negated else pattern
-        if fnmatch.fnmatchcase(name, pat):
-            if negated: return False
-            positive = True
-    return positive
 @dataclass
 class UserAlias:
     hostname: Optional[str] = None
     user: Optional[str] = None
+    exact: bool = False
 def evaluate_user_alias(text: str, machine_id: str) -> UserAlias:
+    """HostName/User from user-config Host blocks that explicitly name machine_id.
+
+    Wildcard Host blocks (for example `Host *`) and Match blocks are ignored here:
+    our managed block is prepended at the top of ~/.ssh/config, so generic defaults
+    are not conflicts and are not mistaken for a user-owned alias for this ID.
+    """
     result = UserAlias()
     section: Optional[str] = None
     matches = False
@@ -634,12 +658,13 @@ def evaluate_user_alias(text: str, machine_id: str) -> UserAlias:
         keyword = tokens[0].lower()
         if keyword == "host":
             section = "host"
-            matches = _hostline_matches(tokens[1:], machine_id)
+            patterns = tokens[1:]
+            negated = ("!" + machine_id) in patterns
+            matches = (machine_id in patterns) and not negated
+            if matches: result.exact = True
             continue
         if keyword == "match":
-            section = "match"
-            matches = False
-            continue
+            section = "match"; matches = False; continue
         if keyword == "include" or section != "host" or not matches or len(tokens) < 2: continue
         if keyword == "hostname" and result.hostname is None: result.hostname = tokens[1]
         elif keyword == "user" and result.user is None: result.user = tokens[1]
@@ -682,41 +707,64 @@ def inspect_setup(cfg: Config) -> SetupReport:
     user_config = user_ssh_path()
     target = user_ssh_target()
     backup = target + SSH_BACKUP_SUFFIX
-    expected_managed = render_managed(cfg.machines)
     managed_text = _read_optional(managed)
     user_text = _read_optional(target)
     include_ok = has_top_level_include(user_text or "")
-    managed_current = managed_text == expected_managed
     old_ids = _managed_block_ids(managed_text)
     local_user = _local_username()
-    states: List[AliasState] = []
+    infos: Dict[str, Tuple[UserAlias, Optional[Dict[str, str]], Optional[str]]] = {}
+    user_owned = set()
     for machine in cfg.machines:
         user_alias = evaluate_user_alias(user_text or "", machine.id)
-        user_differs = ( (user_alias.hostname is not None and user_alias.hostname.casefold() != machine.host.casefold()) or (user_alias.user is not None and user_alias.user != machine.user) )
         values, error = ssh_g(machine.id)
-        if error:
+        infos[machine.id] = (user_alias, values, error)
+        if error or values is None: continue
+        effective_ok = (values.get("hostname", "").casefold() == machine.host.casefold() and values.get("user", "") == machine.user)
+        explicit_differs = ((user_alias.hostname is not None and user_alias.hostname.casefold() != machine.host.casefold()) or (user_alias.user is not None and user_alias.user != machine.user))
+        host_ok = (user_alias.hostname is not None and user_alias.hostname.casefold() == machine.host.casefold()) or (user_alias.hostname is None and machine.host.casefold() == machine.id.casefold())
+        user_ok = (user_alias.user is not None and user_alias.user == machine.user) or (user_alias.user is None and local_user == machine.user)
+        if user_alias.exact and not explicit_differs and host_ok and user_ok and effective_ok:
+            user_owned.add(machine.id)
+    expected_managed = render_managed(cfg.machines, exclude=user_owned)
+    managed_current = managed_text == expected_managed
+    states: List[AliasState] = []
+    for machine in cfg.machines:
+        user_alias, values, error = infos[machine.id]
+        if error or values is None:
             states.append(AliasState(machine.id, machine.address, "conflict", "ssh -G %s failed: %s" % (machine.id, error)))
             continue
-        assert values is not None
         effective_host = values.get("hostname", "")
         effective_user = values.get("user", "")
         effective_ok = (effective_host.casefold() == machine.host.casefold() and effective_user == machine.user)
         default_ok = (effective_host.casefold() == machine.id.casefold() and effective_user == local_user)
-        if user_differs:
-            state = "conflict"
-            detail = ("existing Host %s in ~/.ssh/config resolves to %s@%s, expected %s@%s" % (machine.id, user_alias.user or local_user, user_alias.hostname or machine.id, machine.user, machine.host))
-        elif effective_ok:
-            state = "configured"
-            detail = ""
-        elif include_ok and machine.id in old_ids:
-            state = "missing"
-            detail = "managed alias is stale and will be rewritten"
-        elif default_ok:
-            state = "missing"
-            detail = "alias will be generated"
+        explicit_differs = ((user_alias.hostname is not None and user_alias.hostname.casefold() != machine.host.casefold()) or (user_alias.user is not None and user_alias.user != machine.user))
+        host_ok = (user_alias.hostname is not None and user_alias.hostname.casefold() == machine.host.casefold()) or (user_alias.hostname is None and machine.host.casefold() == machine.id.casefold())
+        user_ok = (user_alias.user is not None and user_alias.user == machine.user) or (user_alias.user is None and local_user == machine.user)
+        if user_alias.exact:
+            if explicit_differs:
+                state = "conflict"
+                detail = "existing Host %s in ~/.ssh/config resolves to %s@%s, expected %s@%s" % (machine.id, user_alias.user or local_user, user_alias.hostname or machine.id, machine.user, machine.host)
+            elif machine.id in user_owned:
+                state = "configured"
+                detail = "existing Host %s block kept; your extra SSH options (Port/ProxyJump/...) are preserved" % machine.id
+            elif host_ok and user_ok:
+                state = "conflict"
+                detail = "existing Host %s in ~/.ssh/config resolves to %s@%s under ssh -G, expected %s@%s; check ordering, Include and Match blocks" % (machine.id, effective_user or "?", effective_host or "?", machine.user, machine.host)
+            else:
+                state = "conflict"
+                detail = "existing Host %s in ~/.ssh/config does not define the expected %s@%s; fix it (or remove/rename it so remotree can manage it) or choose another ID" % (machine.id, machine.user, machine.host)
         else:
-            state = "conflict"
-            detail = ("ssh -G %s resolves to %s@%s, expected %s@%s; another Host/Match block may shadow it" % (machine.id, effective_user or "?", effective_host or "?", machine.user, machine.host))
+            if effective_ok and include_ok:
+                state = "configured"; detail = ""
+            elif include_ok and machine.id in old_ids and managed_current:
+                state = "conflict"
+                detail = "ssh -G %s resolves to %s@%s, expected %s@%s; our managed Host %s is shadowed by another block or system ssh_config" % (machine.id, effective_user or "?", effective_host or "?", machine.user, machine.host, machine.id)
+            elif include_ok and machine.id in old_ids:
+                state = "missing"; detail = "managed alias is stale and will be rewritten"
+            elif default_ok:
+                state = "missing"; detail = "alias will be generated"
+            else:
+                state = "missing"; detail = "alias will be generated (non-specific defaults are overridden by the managed Host block)"
         states.append(AliasState(machine.id, machine.address, state, detail))
     conflicts = [state for state in states if state.state == "conflict"]
     user_exists = os.path.exists(target)
@@ -733,11 +781,21 @@ def _sh_preamble() -> str:
 umask 077
 sep="$(printf '\037')"
 emit() { printf '%s\t%s\n' "$1" "$2"; }
-fail() { printf 'gate\t%s\nerror\t%s\nnext\t%s\n' "$1" "$2" "$3"; exit 1; }
+fail() {
+  if [ "${PLAIN_ERRORS:-0}" = 1 ]; then printf 'remotree: error: [%s] %s\nnext: %s\n' "$1" "$2" "$3" >&2; else printf 'gate\t%s\nerror\t%s\nnext\t%s\n' "$1" "$2" "$3"; fi
+  exit 1
+}
+canon_path() {
+  local p="$1" tail="" base
+  while [ ! -e "$p" ] && [ "$p" != "/" ]; do tail="/${p##*/}${tail}"; p="${p%/*}"; [ -n "$p" ] || p="/"; done
+  if [ -e "$p" ]; then base="$(cd -P -- "$p" 2>/dev/null && pwd -P)" || base="$p"; else base="$p"; fi
+  [ "$base" = "/" ] && printf '/%s' "${tail#/}" || printf '%s%s' "$base" "$tail"
+}
 oneline() { local s="$1"; s="${s//$'\t'/ }"; s="${s//$'\r'/ }"; printf '%s' "${s%%$'\n'*}"; }
 home_display() { case "$1" in "$HOME") printf '~' ;; "$HOME"/*) printf '~/%s' "${1#"$HOME"/}" ;; *) printf '%s' "$1" ;; esac; }
 have() { command -v "$1" >/dev/null 2>&1; }
 is_bare() { [ -d "$GIT_DIR" ] && [ "$(git -C "$GIT_DIR" rev-parse --is-bare-repository 2>/dev/null || true)" = "true" ]; }
+is_managed() { is_bare && [ "$(git -C "$GIT_DIR" config --get remotree.managed 2>/dev/null || true)" = "true" ]; }
 detect_repo() {
   REPO_EXISTS=0; REPO_BARE=0
   if is_bare; then REPO_EXISTS=1; REPO_BARE=1; elif [ -e "$GIT_DIR" ]; then REPO_EXISTS=1; fi
@@ -763,6 +821,17 @@ resolve_root() {
   case "$ROOT" in /*) rel="${ROOT#/}"; case "$rel" in */*) ;; *) fail "root guard" "REMOTREE_ROOT is too shallow" "use ~/.remotree or /srv/remotree (at least two levels below /)" ;; esac ;; esac
   [ ! -L "$ROOT" ] || fail "root guard" "remote root $(home_display "$ROOT") is a symlink; refusing" "use the real path or remove the symlink"
   if [ -e "$ROOT" ] && [ ! -d "$ROOT" ]; then fail "root guard" "remote root $(home_display "$ROOT") exists but is not a directory" "move it aside or choose another REMOTREE_ROOT"; fi
+  # Canonicalize the remote home/root so symlinked ancestors (e.g. a symlinked home) do not make our
+  # paths differ from git's canonical worktree paths. Symlinks at/below ROOT are still refused above/below.
+  local canon_home canon_root rel2
+  canon_home="$(canon_path "$HOME")"; [ -n "$canon_home" ] || canon_home="$HOME"; HOME="$canon_home"
+  case "$ROOT_RAW" in "~"|"~/") ROOT="$HOME" ;; "~/"*) ROOT="$HOME/${ROOT_RAW#??}" ;; *) ROOT="$ROOT_RAW" ;; esac
+  canon_root="$(canon_path "$ROOT")"; [ -n "$canon_root" ] || canon_root="$ROOT"; ROOT="$canon_root"
+  [ "$ROOT" != "/" ] || fail "root guard" "REMOTREE_ROOT must not resolve to /" "$hint"
+  [ "$ROOT" != "$HOME" ] || fail "root guard" "REMOTREE_ROOT must not resolve to the remote home directory" "$hint"
+  case "$HOME" in "$ROOT"/*) fail "root guard" "REMOTREE_ROOT must not be a parent of the remote home directory" "$hint" ;; esac
+  case "$ROOT" in /*) rel2="${ROOT#/}"; case "$rel2" in */*) ;; *) fail "root guard" "REMOTREE_ROOT resolves to a shallow path" "use ~/.remotree or /srv/remotree (at least two levels below /)" ;; esac ;; esac
+  [ ! -L "$ROOT" ] || fail "root guard" "remote root $(home_display "$ROOT") is a symlink; refusing" "use the real path or remove the symlink"
 }
 validate_repo() { case "$REPO" in ""|.*|-*|*[!A-Za-z0-9._-]*) fail "repo key" "invalid REMOTREE_REPO_NAME" "use letters, digits, '.', '_' or '-'" ;; esac; }
 assert_under_root() {
@@ -801,8 +870,8 @@ find_wt() {  # uses WT and BRANCH; sets FOUND_AT (branch at WT), WHERE_BRANCH (p
 }
 in_progress_of() {
   local wt="$1" gd
-  gd="$(git -C "$wt" rev-parse --git-dir 2>/dev/null || true)"
-  [ -n "$gd" ] || return 0
+  if ! gd="$(git -C "$wt" rev-parse --git-dir 2>/dev/null)"; then printf 'error'; return 0; fi
+  [ -n "$gd" ] || { printf 'error'; return 0; }
   case "$gd" in /*) ;; *) gd="$wt/$gd" ;; esac
   [ -e "$gd/MERGE_HEAD" ] && { printf 'merge'; return 0; }
   if [ -d "$gd/rebase-merge" ] || [ -d "$gd/rebase-apply" ]; then printf 'rebase'; return 0; fi
@@ -812,7 +881,8 @@ in_progress_of() {
   [ -d "$gd/sequencer" ] && { printf 'sequencer'; return 0; }
   return 0
 }
-dirty_count() { local n=0 line; while IFS= read -r line; do [ -n "$line" ] && n=$((n + 1)); done <<< "$(git -C "$1" status --porcelain --untracked-files=normal 2>/dev/null || true)"; printf '%s' "$n"; }
+dirty_count() { local out line n=0; if ! out="$(git -C "$1" status --porcelain --untracked-files=normal 2>/dev/null)"; then printf 'error'; return 0; fi; while IFS= read -r line; do [ -n "$line" ] && n=$((n + 1)); done <<< "$out"; printf '%s' "$n"; }
+ignored_count() { local out line n=0; if ! out="$(git -C "$1" status --porcelain --untracked-files=normal --ignored=matching 2>/dev/null)"; then printf 'error'; return 0; fi; while IFS= read -r line; do case "$line" in "!! "*) n=$((n + 1)) ;; esac; done <<< "$out"; printf '%s' "$n"; }
 disk_avail_kb() {
   local target="$1" out last fs total used avail rest
   [ -d "$target" ] || target="$HOME"
@@ -822,11 +892,12 @@ disk_avail_kb() {
   read -r fs total used avail rest <<< "$last"; printf '%s' "${avail:-}"
 }
 """
-def _path_header(root_raw: str, repo_key: str) -> str:
-    return (_sh_preamble() + _bash_assign("ROOT_RAW", root_raw) + _bash_assign("REPO", repo_key)
+def _path_header(root_raw: str, repo_key: str, pre: str = "") -> str:
+    return (_sh_preamble() + pre + _bash_assign("ROOT_RAW", root_raw) + _bash_assign("REPO", repo_key)
             + 'resolve_root\nvalidate_repo\nGIT_DIR="$ROOT/$REPO.git"\nWT_DIR="$ROOT/worktrees/$REPO"\n')
 def _script(cfg: Config, **values: str) -> str:
-    text = _path_header(cfg.root_raw, cfg.repo_key)
+    plain = bool(values.pop("_plain", False))
+    text = _path_header(cfg.root_raw, cfg.repo_key, _bash_assign("PLAIN_ERRORS", "1") if plain else "")
     for key in sorted(values):
         text += _bash_assign(key, values[key])
     return text
@@ -838,9 +909,11 @@ emit home "$HOME"; emit root "$ROOT"; emit disk_avail_kb "$(disk_avail_kb "$ROOT
 if [ -L "$GIT_DIR" ]; then fail "repo" "remote repo path $(home_display "$GIT_DIR") is a symlink; refusing" "remove the symlink or set REMOTREE_REPO_NAME to another key"; fi
 if [ -e "$GIT_DIR" ]; then
   is_bare || fail "repo" "remote path $(home_display "$GIT_DIR") exists but is not a bare git repo" "move it aside or set REMOTREE_REPO_NAME to another key; refusing to clobber"
+  is_managed || fail "repo" "remote path $(home_display "$GIT_DIR") is a bare git repo that remotree did not create (missing remotree.managed); refusing to adopt it" "set REMOTREE_REPO_NAME to another key or move that repository aside"
   emit repo_created 0
 else
   out="$(git init --bare "$GIT_DIR" 2>&1)" || fail "repo" "git init --bare failed at $(home_display "$GIT_DIR"): $(oneline "$out")" "check that git is installed and the remote root is writable"
+  git -C "$GIT_DIR" config remotree.managed true || fail "repo" "could not mark the new remote bare repo as managed" "check that $GIT_DIR/config is writable"
   emit repo_created 1
 fi
 for kv in "user.name:$USER_NAME" "user.email:$USER_EMAIL"; do
@@ -857,6 +930,7 @@ def open_worktree_script(cfg: Config, branch: str, base: str) -> str:
 WT="$WT_DIR/$BRANCH"
 [ ! -L "$GIT_DIR" ] || fail "path guard" "remote repo path $(home_display "$GIT_DIR") is a symlink; refusing" "remove the symlink or use the real path"
 is_bare || fail "repo" "remote bare repo $(home_display "$GIT_DIR") is missing" "rerun \`remotree open $BRANCH --from <ref>\`"
+is_managed || fail "repo" "remote path $(home_display "$GIT_DIR") is not managed by remotree (missing remotree.managed); refusing to touch it" "set REMOTREE_REPO_NAME to another key or move that repository aside"
 assert_under_root "$WT"
 find_wt
 if [ -n "$FOUND_AT" ] && [ "$WHERE_BRANCH" = "$WT" ] && [ -d "$WT" ]; then emit status existing; emit path "$(home_display "$WT")"; emit head "$(git -C "$WT" rev-parse HEAD 2>/dev/null || true)"; exit 0; fi
@@ -892,14 +966,14 @@ emit root "$(home_display "$ROOT")"; emit disk_avail_kb "$(disk_avail_kb "$ROOT"
 gv="$(git --version 2>/dev/null || true)"; emit git_ok "$( [ -n "$gv" ] && printf 1 || printf 0 )"; emit git_version "$gv"
 if have tmux; then emit tmux_ok 1; emit tmux_version "$(tmux -V 2>/dev/null || true)"; else emit tmux_ok 0; emit tmux_version ""; fi
 if [ -n "$AGENT_BIN" ]; then ap="$(command -v -- "$AGENT_BIN" 2>/dev/null || true)"; emit agent_path "$( [ -n "$ap" ] && home_display "$ap" || true )"; else emit agent_path ""; fi
-emit repo_path "$(home_display "$GIT_DIR")"; detect_repo; emit repo_exists "$REPO_EXISTS"; emit repo_bare "$REPO_BARE"
+emit repo_path "$(home_display "$GIT_DIR")"; detect_repo; emit repo_exists "$REPO_EXISTS"; emit repo_bare "$REPO_BARE"; emit repo_managed "$( is_managed && printf 1 || printf 0 )"
 base=""; [ "$REPO_BARE" = 1 ] && base="$(git -C "$GIT_DIR" config --get remotree.base 2>/dev/null || true)"; emit repo_base "$base"
 if [ "$REPO_BARE" = 1 ]; then
   WT_LIST="$(list_worktrees)"
   while IFS="$sep" read -r wp wb flags; do
     case "$flags" in *,bare,*) continue ;; esac
     [ -n "$wp" ] || continue
-    dc=0; ip=""; if [ -d "$wp" ]; then dc="$(dirty_count "$wp")"; ip="$(in_progress_of "$wp")"; fi
+    dc=0; ip=""; if [ -d "$wp" ]; then dc="$(dirty_count "$wp")"; ip="$(in_progress_of "$wp")"; else dc="missing"; fi
     emit worktree "$(home_display "$wp")$sep$wb$sep$flags$sep$dc$sep$ip"
   done <<< "$WT_LIST"
 fi
@@ -912,6 +986,7 @@ def enter_script(cfg: Config, machine_id: str, branch: str, session: str, sessio
     text += r"""
 WT="$WT_DIR/$BRANCH"; assert_under_root "$WT"
 is_bare || fail "workspace" "remote repository is missing for machine '$MACHINE'" "run \`remotree open $BRANCH\` first"
+is_managed || fail "repo" "remote path $(home_display "$GIT_DIR") is not managed by remotree (missing remotree.managed); refusing to enter it" "set REMOTREE_REPO_NAME to another key or use \`remotree open $BRANCH\`"
 find_wt
 if [ "$FOUND_AT" != "$BRANCH" ] || [ "$WHERE_BRANCH" != "$WT" ] || [ ! -d "$WT" ]; then fail "workspace" "no remote worktree for branch '$BRANCH' on machine '$MACHINE'" "run \`remotree open $BRANCH\` first"; fi
 have tmux || fail "tmux" "tmux is not installed on machine '$MACHINE'" "install tmux on the remote (or use \`remotree run -- <argv>\`; run does not need tmux)"
@@ -937,11 +1012,13 @@ def send_precheck_script(cfg: Config, branch: str) -> str:
     text = _script(cfg, BRANCH=branch) + r"""
 WT="$WT_DIR/$BRANCH"; assert_under_root "$WT"
 is_bare || fail "send" "remote repository is missing" "run \`remotree open $BRANCH\` first; nothing was pushed"
+is_managed || fail "send" "remote path $(home_display "$GIT_DIR") is not managed by remotree (missing remotree.managed)" "set REMOTREE_REPO_NAME to another key; nothing was pushed"
 [ -d "$WT" ] || fail "send" "remote worktree $(home_display "$WT") is missing" "run \`remotree open $BRANCH\` first; nothing was pushed"
 find_wt
 if [ -n "$WHERE_BRANCH" ] && [ "$WHERE_BRANCH" != "$WT" ]; then fail "send" "branch '$BRANCH' is checked out at $(home_display "$WHERE_BRANCH"), not $(home_display "$WT")" "remove or clean up that worktree yourself, then open the workspace again; nothing was pushed"; fi
 [ "$FOUND_AT" = "$BRANCH" ] || fail "send" "remote worktree $(home_display "$WT") is not checked out on branch '$BRANCH'" "run \`remotree open $BRANCH\` or check the remote worktree; nothing was pushed"
 dc="$(dirty_count "$WT")"; ip="$(in_progress_of "$WT")"
+if [ "$dc" = "error" ] || [ "$ip" = "error" ]; then fail "send" "remote worktree $(home_display "$WT") is broken (git cannot read its state)" "repair it (\`git worktree repair\`) or run \`remotree cleanup $BRANCH --apply\`; nothing was pushed"; fi
 if [ "$dc" != "0" ] || [ -n "$ip" ]; then
   if [ -n "$ip" ]; then reason="in progress ($ip)"; else reason="dirty ($dc uncommitted entries)"; fi
   fail "send" "remote worktree $(home_display "$WT") is $reason" "commit or stash the remote changes (or run \`remotree enter\`), then retry; nothing was pushed"
@@ -953,10 +1030,13 @@ def send_merge_script(cfg: Config, branch: str) -> str:
     text = _script(cfg, BRANCH=branch) + r"""
 WT="$WT_DIR/$BRANCH"; assert_under_root "$WT"
 if ! is_bare || [ ! -d "$WT" ]; then emit gate send; emit error "remote repository or worktree disappeared before the fast-forward"; emit next "the push may have updated refs/remotes/origin/$BRANCH; run \`remotree status\` and reopen the workspace; the worktree was not touched"; exit 1; fi
+if ! is_managed; then emit gate send; emit error "remote path $(home_display "$GIT_DIR") is not managed by remotree (missing remotree.managed)"; emit next "the pushed commit stays in refs/remotes/origin/$BRANCH and the worktree was not touched; set REMOTREE_REPO_NAME to another key"; exit 1; fi
+if ! git -C "$WT" rev-parse --git-dir >/dev/null 2>&1; then emit gate send; emit error "remote worktree $(home_display "$WT") is broken: git cannot read its git dir"; emit next "repair it (\`git worktree repair\`) or reopen the workspace; the pushed commit stays in refs/remotes/origin/$BRANCH and the worktree was not changed"; exit 1; fi
 find_wt
 if [ -n "$WHERE_BRANCH" ] && [ "$WHERE_BRANCH" != "$WT" ]; then emit gate send; emit error "branch '$BRANCH' moved to another worktree before the fast-forward"; emit next "run \`remotree status\`; the pushed commit stays in refs/remotes/origin/$BRANCH and the worktree was not touched"; exit 1; fi
 if [ "$FOUND_AT" != "$BRANCH" ]; then emit gate send; emit error "remote worktree $(home_display "$WT") is no longer checked out on branch '$BRANCH'"; emit next "run \`remotree status\`; the pushed commit stays in refs/remotes/origin/$BRANCH and the worktree was not touched"; exit 1; fi
 dc="$(dirty_count "$WT")"; ip="$(in_progress_of "$WT")"
+if [ "$dc" = "error" ] || [ "$ip" = "error" ]; then emit gate send; emit error "remote worktree $(home_display "$WT") is broken: git cannot read its state"; emit next "repair it (\`git worktree repair\`) or reopen the workspace; the pushed commit stays in refs/remotes/origin/$BRANCH and the worktree was not changed"; exit 1; fi
 if [ "$dc" != "0" ] || [ -n "$ip" ]; then emit gate send; emit error "remote worktree became dirty or in progress before the fast-forward (pushed commit is stored in refs/remotes/origin/$BRANCH)"; emit next "clean up the remote worktree, then run \`remotree send\` again; the worktree was not changed"; exit 1; fi
 old="$(git -C "$WT" rev-parse HEAD 2>/dev/null || true)"
 target="$(git -C "$GIT_DIR" rev-parse --verify --quiet "refs/remotes/origin/$BRANCH" 2>/dev/null || true)"
@@ -975,27 +1055,29 @@ emit status merged; emit old "$old"; emit new "$(git -C "$WT" rev-parse HEAD 2>/
     return text
 def run_script(cfg: Config, machine_id: str, branch: str, argv: Sequence[str], min_free_kb: int) -> str:
     tokens = " ".join(shlex.quote(arg) for arg in argv)
-    text = _sh_preamble() + _bash_assign("ROOT_RAW", cfg.root_raw) + _bash_assign("REPO", cfg.repo_key)
-    text += _bash_assign("MACHINE", machine_id) + _bash_assign("BRANCH", branch) + "MIN_FREE_KB=%d\n" % min_free_kb
+    text = _script(cfg, _plain=True, MACHINE=machine_id, BRANCH=branch)
+    text += "MIN_FREE_KB=%d\n" % min_free_kb
     text += r"""
-case "$ROOT_RAW" in "~"|"~/") ROOT="$HOME" ;; "~/"*) ROOT="$HOME/${ROOT_RAW#??}" ;; *) ROOT="$ROOT_RAW" ;; esac
-while [ "$ROOT" != "/" ] && [ "${ROOT%/}" != "$ROOT" ]; do ROOT="${ROOT%/}"; done
-WT="$ROOT/worktrees/$REPO/$BRANCH"
-if [ ! -d "$WT" ]; then printf 'remotree: error: [workspace] no remote worktree for branch %s on machine %s\n' "$BRANCH" "$MACHINE" >&2; printf 'next: run `remotree open %s` first\n' "$BRANCH" >&2; exit 1; fi
+WT="$WT_DIR/$BRANCH"; assert_under_root "$WT"
+is_bare || fail "workspace" "remote repository is missing for machine '$MACHINE'" "run \`remotree open $BRANCH\` first"
+is_managed || fail "repo" "remote path $(home_display "$GIT_DIR") is not managed by remotree (missing remotree.managed); refusing to run in it" "set REMOTREE_REPO_NAME to another key or use \`remotree open $BRANCH\`"
+find_wt
+if [ "$FOUND_AT" != "$BRANCH" ] || [ "$WHERE_BRANCH" != "$WT" ] || [ ! -d "$WT" ]; then fail "workspace" "no remote worktree for branch '$BRANCH' on machine '$MACHINE'" "run \`remotree open $BRANCH\` first"; fi
 avail="$(disk_avail_kb "$WT")"
 case "$avail" in ''|*[!0-9]*) ;; *) if [ "$avail" -lt "$MIN_FREE_KB" ]; then printf 'remotree: warning: [disk] %s GiB free on machine %s is below REMOTREE_MIN_FREE_GB; continuing (warning only)\n' "$((avail / 1048576))" "$MACHINE" >&2; fi ;; esac
-cd -- "$WT" || { printf 'remotree: error: [workspace] could not enter %s\n' "$WT" >&2; exit 1; }
+cd -- "$WT" || fail "workspace" "could not enter $(home_display "$WT")" "inspect the remote worktree permissions"
 argv=(__ARGV__)
 exec "${argv[@]}"
 """
     return text.replace("__ARGV__", tokens)
+
 def cleanup_inspect_script(cfg: Config, machine_id: str) -> str:
     text = _script(cfg, MACHINE=machine_id) + r"""
 export GIT_OPTIONAL_LOCKS=0
 emit root "$(home_display "$ROOT")"; emit repo_key "$REPO"; emit git_dir "$(home_display "$GIT_DIR")"; emit wt_dir "$(home_display "$WT_DIR")"
 emit root_symlink "$( [ -L "$ROOT" ] && printf 1 || printf 0 )"
 tree_link=0; if [ -L "$ROOT" ] || [ -L "$ROOT/worktrees" ] || [ -L "$WT_DIR" ]; then tree_link=1; fi; emit tree_symlink "$tree_link"
-detect_repo; emit repo_exists "$REPO_EXISTS"; emit repo_bare "$REPO_BARE"
+detect_repo; emit repo_exists "$REPO_EXISTS"; emit repo_bare "$REPO_BARE"; emit repo_managed "$( is_managed && printf 1 || printf 0 )"
 emit git_dir_symlink "$( [ -L "$GIT_DIR" ] && printf 1 || printf 0 )"
 base=""; [ "$REPO_BARE" = 1 ] && base="$(git -C "$GIT_DIR" config --get remotree.base 2>/dev/null || true)"; emit repo_base "$base"
 if [ "$REPO_BARE" = 1 ]; then
@@ -1003,10 +1085,10 @@ if [ "$REPO_BARE" = 1 ]; then
   while IFS="$sep" read -r wp wb flags; do
     case "$flags" in *,bare,*) continue ;; esac
     [ -n "$wp" ] || continue
-    dc=0; ip=""; if [ -d "$wp" ]; then dc="$(dirty_count "$wp")"; ip="$(in_progress_of "$wp")"; fi
+    dc=0; ip=""; ig=0; if [ -d "$wp" ]; then dc="$(dirty_count "$wp")"; ip="$(in_progress_of "$wp")"; ig="$(ignored_count "$wp")"; fi
     inroot=0; rel=""; case "$wp" in "$WT_DIR"/*) inroot=1; rel="${wp#"$WT_DIR"/}" ;; esac
     link=0; link_in_path "$wp" && link=1
-    emit worktree "$(home_display "$wp")$sep$wb$sep$flags$sep$dc$sep$ip$sep$inroot$sep$rel$sep$link"
+    emit worktree "$(home_display "$wp")$sep$wb$sep$flags$sep$dc$sep$ip$sep$inroot$sep$rel$sep$link$sep$ig"
   done <<< "$WT_LIST"
   git -C "$GIT_DIR" for-each-ref --format='%(refname:short)' refs/heads 2>/dev/null | while IFS= read -r b; do [ -n "$b" ] && emit branch "$b"; done
 fi
@@ -1024,7 +1106,7 @@ add_blocker() { blockers="${blockers}blocker	$1
 if [ -L "$ROOT" ]; then add_blocker "remote root $(home_display "$ROOT") is a symlink; refusing cleanup"; fi
 if [ -L "$ROOT/worktrees" ] || [ -L "$WT_DIR" ]; then add_blocker "worktree directory under $(home_display "$ROOT") is a symlink; refusing cleanup"; fi
 detect_repo
-if [ "$REPO_EXISTS" = 1 ] && [ -L "$GIT_DIR" ]; then add_blocker "remote path $(home_display "$GIT_DIR") is a symlink; refusing cleanup"; elif [ "$REPO_EXISTS" = 1 ] && [ "$REPO_BARE" != 1 ]; then add_blocker "remote path $(home_display "$GIT_DIR") exists but is not a bare git repo; refusing cleanup"; fi
+if [ "$REPO_EXISTS" = 1 ] && [ -L "$GIT_DIR" ]; then add_blocker "remote path $(home_display "$GIT_DIR") is a symlink; refusing cleanup"; elif [ "$REPO_EXISTS" = 1 ] && [ "$REPO_BARE" != 1 ]; then add_blocker "remote path $(home_display "$GIT_DIR") exists but is not a bare git repo; refusing cleanup"; elif [ "$REPO_BARE" = 1 ] && ! is_managed; then add_blocker "remote path $(home_display "$GIT_DIR") is not managed by remotree (missing remotree.managed); refusing to touch it"; fi
 WT_LIST=""; [ "$REPO_BARE" = 1 ] && WT_LIST="$(list_worktrees)"
 check_targets=""
 while IFS= read -r br; do
@@ -1039,12 +1121,16 @@ while IFS= read -r br; do
   if [ "$FOUND_AT" != "$br" ]; then add_blocker "expected worktree $(home_display "$WT") for branch '$br' is not registered; refusing to remove it"; continue; fi
   if [ "$LOCKED" = 1 ]; then add_blocker "worktree $(home_display "$WT") is locked; unlock it manually before cleanup"; continue; fi
   if [ -d "$WT" ]; then
-    dc="$(dirty_count "$WT")"; ip="$(in_progress_of "$WT")"
-    if [ "$dc" != "0" ] || [ -n "$ip" ]; then
+    dc="$(dirty_count "$WT")"; ip="$(in_progress_of "$WT")"; ig="$(ignored_count "$WT")"
+    if [ "$dc" = "error" ] || [ "$ip" = "error" ] || [ "$ig" = "error" ]; then add_blocker "worktree $(home_display "$WT") is broken (git cannot read its state); repair it or remove it manually"; continue; fi
+    if [ "$dc" != "0" ] || [ -n "$ip" ] || [ "$ig" != "0" ]; then
       if [ "$DISCARD_DIRTY" = 1 ]; then check_targets="${check_targets}force$sep$br
 "; else
-        if [ -n "$ip" ]; then reason="in progress ($ip)"; else reason="dirty ($dc uncommitted entries)"; fi
-        add_blocker "worktree $(home_display "$WT") is $reason; commit or stash, or pass --discard-dirty with --apply (uncommitted work is lost)"
+        if [ "$dc" != "0" ] || [ -n "$ip" ]; then
+          if [ -n "$ip" ]; then reason="in progress ($ip)"; else reason="dirty ($dc uncommitted entries)"; fi
+          add_blocker "worktree $(home_display "$WT") is $reason; commit or stash, or pass --discard-dirty with --apply (uncommitted work is lost)"
+        fi
+        if [ "$ig" != "0" ]; then add_blocker "worktree $(home_display "$WT") has $ig ignored entries that cleanup would delete; move them out or pass --discard-dirty with --apply (ignored work is lost)"; fi
       fi
     else check_targets="${check_targets}clean$sep$br
 "; fi
@@ -1075,11 +1161,18 @@ if [ -n "$TARGET_SESSIONS" ]; then
     done <<< "$TARGET_SESSIONS"
   fi
 fi
+prune_parents() {
+  local p="${1%/*}"
+  while [ -n "$p" ] && [ "$p" != "$WT_DIR" ] && [ "$p" != "$ROOT" ]; do
+    case "$p" in "$WT_DIR"/*) rmdir "$p" 2>/dev/null || break; emit dir_removed "$(home_display "$p")" ;; *) break ;; esac
+    p="${p%/*}"
+  done
+}
 removed=0; missing=0
 while IFS="$sep" read -r state br; do
   [ -n "$br" ] || continue
   WT="$WT_DIR/$br"
-  if [ "$state" = "missing" ]; then missing=$((missing + 1)); emit worktree_missing "$(home_display "$WT")"; continue; fi
+  if [ "$state" = "missing" ]; then missing=$((missing + 1)); emit worktree_missing "$(home_display "$WT")"; prune_parents "$WT"; continue; fi
   if [ "$state" = "force" ]; then
     out="$(git -C "$GIT_DIR" worktree remove --force "$WT" 2>&1)" || fail "cleanup" "forced removal of dirty worktree $(home_display "$WT") failed: $(oneline "$out")" "inspect the worktree manually; no branch was deleted"
     emit worktree_removed "$(home_display "$WT")"; emit worktree_discarded "$(home_display "$WT")"
@@ -1087,6 +1180,7 @@ while IFS="$sep" read -r state br; do
     out="$(git -C "$GIT_DIR" worktree remove "$WT" 2>&1)" || fail "cleanup" "git worktree remove failed for $(home_display "$WT"): $(oneline "$out")" "inspect the worktree manually; no branch was deleted"
     emit worktree_removed "$(home_display "$WT")"
   fi
+  prune_parents "$WT"
   removed=$((removed + 1))
 done <<< "$check_targets"
 if [ "$REPO_BARE" = 1 ]; then
@@ -1233,17 +1327,22 @@ def _parse_status_remote(cfg: Config, machine: Machine, recs: Sequence[Tuple[str
     else: agent_doc = {"command": None, "binary": None, "path": None, "ok": None}
     repo_exists = first(recs, "repo_exists") == "1"
     repo_bare = first(recs, "repo_bare") == "1"
-    repo_doc: Dict[str, Any] = { "path": first(recs, "repo_path") or ("~/.remotree/%s.git" % cfg.repo_key), "exists": repo_exists, "bare": repo_bare, "base": (first(recs, "repo_base") or None) if repo_bare else None, }
+    repo_managed = first(recs, "repo_managed") == "1"
+    repo_doc: Dict[str, Any] = { "path": first(recs, "repo_path") or ("~/.remotree/%s.git" % cfg.repo_key), "exists": repo_exists, "bare": repo_bare, "managed": repo_managed, "base": (first(recs, "repo_base") or None) if repo_bare else None, }
     worktrees: List[Dict[str, Any]] = []
     for value in all_of(recs, "worktree"):
         parts = value.split(SEP)
         if len(parts) < 5: continue
         path, branch, flags, dirty_raw, in_progress = parts[0], parts[1], parts[2], parts[3], parts[4]
         if ",bare," in flags: continue
+        dirty_error = (not dirty_raw.isdigit()) or in_progress == "error"
         dirty_entries = int(dirty_raw) if dirty_raw.isdigit() else 0
-        worktrees.append({ "path": path, "branch": branch or None, "clean": dirty_entries == 0 and not in_progress, "dirty_entries": dirty_entries, "in_progress": in_progress or None, "locked": ",locked," in flags, "detached": ",detached," in flags, })
+        in_progress_val = None if in_progress in ("", "error") else in_progress
+        worktrees.append({ "path": path, "branch": branch or None, "clean": (not dirty_error) and dirty_entries == 0 and not in_progress_val, "dirty_entries": dirty_entries, "in_progress": in_progress_val, "dirty_error": dirty_error, "locked": ",locked," in flags, "detached": ",detached," in flags, })
+        if dirty_error: warnings.append("could not read the state of worktree %s (git failed; treated as not clean)" % path)
     sessions = sorted(all_of(recs, "session"))
     if repo_exists and not repo_bare: warnings.append("remote path %s exists but is not a bare git repo; open refuses to clobber it" % repo_doc["path"])
+    if repo_bare and not repo_managed: warnings.append("remote path %s is not managed by remotree (missing remotree.managed); open and cleanup will refuse it" % repo_doc["path"])
     return { "reachable": True, "ssh": True, "root": first(recs, "root") or cfg.root_raw, "git": {"ok": git_ok, "version": git_version or None}, "tmux": {"ok": tmux_ok, "version": tmux_version or None}, "disk": {"available_gb": available_gb, "min_free_gb": cfg.min_free_gb, "warning": disk_warning}, "agent": agent_doc, "repo": repo_doc, "worktrees": worktrees, "sessions": sessions, "warnings": warnings, }
 def _format_gb(value: float) -> str:
     return ("%g" % value)
@@ -1262,7 +1361,8 @@ def _status_human_remote(doc: Dict[str, Any]) -> None:
     elif agent["ok"]: out_line("  agent: %s -> %s (found in non-login PATH)" % (agent["command"], agent["path"]))
     else: out_line("  agent: %s (binary not found in non-login PATH; enter runs it in a login shell)" % agent["command"])
     repo = doc["repo"]
-    if repo["exists"] and repo["bare"]: out_line("  repo: %s (bare, base %s)" % (repo["path"], repo["base"] or "unset"))
+    if repo["exists"] and repo["bare"] and repo.get("managed"): out_line("  repo: %s (bare, managed, base %s)" % (repo["path"], repo["base"] or "unset"))
+    elif repo["exists"] and repo["bare"]: out_line("  repo: %s (bare, NOT managed by remotree; open/cleanup refuse it)" % repo["path"])
     elif repo["exists"]: out_line("  repo: %s (exists but is not a bare repo; open refuses to clobber it)" % repo["path"])
     else: out_line("  repo: %s (missing; run `remotree open <branch>`)" % repo["path"])
     worktrees = doc["worktrees"]
@@ -1272,7 +1372,8 @@ def _status_human_remote(doc: Dict[str, Any]) -> None:
         for wt in worktrees:
             branch = wt["branch"] or ("(detached)" if wt["detached"] else "(unknown)")
             state = "clean"
-            if wt["in_progress"]: state = "in progress (%s)" % wt["in_progress"]
+            if wt.get("dirty_error"): state = "UNKNOWN (git status failed)"
+            elif wt["in_progress"]: state = "in progress (%s)" % wt["in_progress"]
             elif wt["dirty_entries"]: state = "dirty (%d entries)" % wt["dirty_entries"]
             if wt["locked"]: state += ", locked"
             out_line("    %s  %s  %s" % (branch, wt["path"], state))
@@ -1315,6 +1416,39 @@ def _cmd_status(args: Any, repo: Repo) -> int:
         if not local_printed: _status_human_local(repo, cfg, active, sel, warnings)
         err_line(format_error(exc))
         return exc.code
+def _push_base(repo: Repo, url: str, refspecs: Sequence[str], machine: Machine, base: str, seed_label: str, seed_sha: str) -> str:
+    """Push refs/heads/<base> and refs/remotes/origin/<base> atomically; fall back to ordered pushes only if git/remote lacks --atomic."""
+    env = git_ssh_env()
+    def run_push(extra_args: Sequence[str], refs: Optional[Sequence[str]] = None) -> subprocess.CompletedProcess:
+        argv = ["git", "-C", repo.toplevel, "push"] + list(extra_args) + [url] + list(refspecs if refs is None else refs)
+        try:
+            return run_local(argv, env=env, timeout=300.0)
+        except RemotreeError:
+            raise
+        except subprocess.TimeoutExpired:
+            raise RemotreeError("git push of base '%s' timed out" % base, hint="check the connection to machine '%s' and retry" % machine.id, gate="base update")
+    push = run_push(["--atomic"])
+    push_output = (push.stdout or "") + (push.stderr or "")
+    unsupported = ("does not support --atomic" in push_output.lower()) or ("does not support atomic" in push_output.lower())
+    if push.returncode != 0 and unsupported:
+        # Older git/remote: push refs/heads/<base> first, then origin/<base>; report partial state explicitly.
+        first = run_push([], [refspecs[0]])
+        first_out = (first.stdout or "") + (first.stderr or "")
+        if first.returncode != 0:
+            detail = _git_error_detail(machine, first.stderr or first.stdout) or "push rejected"
+            if _git_non_ff_error(first_out): raise RemotreeError( "base update rejected on machine '%s': refs/heads/%s is not a fast-forward of local %s (%s); no refs were updated" % (machine.id, base, seed_label, detail), hint="open never force-pushes; reconcile base '%s' yourself (e.g. `remotree bring`, merge locally) or open with a different --base" % base, gate="base update" )
+            raise RemotreeError( "could not push base '%s' to machine '%s': %s; no refs were updated" % (base, machine.id, detail), hint="check remote hooks/permissions and that git and ssh work on the remote (`remotree status`), then retry", gate="base update" )
+        second = run_push([], [refspecs[1]])
+        second_out = (second.stdout or "") + (second.stderr or "")
+        if second.returncode != 0:
+            detail = _git_error_detail(machine, second.stderr or second.stdout) or "push rejected"
+            raise RemotreeError( "base ref refs/heads/%s was updated to %s, but refs/remotes/origin/%s could not be updated: %s" % (base, seed_sha[:7], base, detail), hint="refs/heads/%s is current; fix the push problem and rerun `remotree open` to refresh origin/%s" % (base, base), gate="base update" )
+        return second_out
+    if push.returncode != 0:
+        detail = _git_error_detail(machine, push.stderr or push.stdout) or "push rejected"
+        if _git_non_ff_error(push_output): raise RemotreeError( "base update rejected on machine '%s': refs/heads/%s is not a fast-forward of local %s (%s); no refs were updated (atomic push)" % (machine.id, base, seed_label, detail), hint="open never force-pushes; reconcile base '%s' yourself (e.g. `remotree bring`, merge locally) or open with a different --base" % base, gate="base update" )
+        raise RemotreeError( "could not push base '%s' to machine '%s': %s; no refs were updated (atomic push)" % (base, machine.id, detail), hint="check remote hooks/permissions and that git and ssh work on the remote (`remotree status`), then retry", gate="base update" )
+    return push_output
 def _cmd_open(args: Any, repo: Repo) -> int:
     cfg = load_config(repo)
     _print_config_warnings(cfg)
@@ -1326,7 +1460,7 @@ def _cmd_open(args: Any, repo: Repo) -> int:
         branch = validate_branch(repo, current)
     from_ref = args.from_ref
     base_arg = validate_branch(repo, args.base, gate="base") if args.base else None
-    sel = select_machine(cfg, active, args.machine)
+    sel = select_machine(cfg, active, args.machine, allow_active_fallback=False)
     machine = sel.machine
     user_name = local_git_config(repo, "user.name")
     user_email = local_git_config(repo, "user.email")
@@ -1349,7 +1483,7 @@ def _cmd_open(args: Any, repo: Repo) -> int:
     if from_ref:
         seed_ref = from_ref
         if base is None:
-            base = from_ref.split("/")[-1] if from_ref.startswith("refs/heads/") else _infer_branch_name(repo, from_ref)
+            base = from_ref[len("refs/heads/"):] if from_ref.startswith("refs/heads/") else _infer_branch_name(repo, from_ref)
             base = base or "main"
     elif recorded_base is None:
         if not current: raise UsageError("detached HEAD and no --from given", hint="pass `--from <local-branch-or-ref>` to seed the remote base", gate="seed ref")
@@ -1359,6 +1493,8 @@ def _cmd_open(args: Any, repo: Repo) -> int:
         base = base or recorded_base
         seed_ref = "refs/heads/" + base
     base = validate_branch(repo, base, gate="base")
+    if branch == base:
+        raise RemotreeError( "branch '%s' is the base branch; a workspace must not check out the base branch" % branch, hint="pass a different `--base <name>` (for example `--base main --from main`), or open a different branch; base updates refuse a checked-out base", gate="workspace", )
     if seed_ref.startswith("refs/heads/"): seed_label = seed_ref[len("refs/heads/"):]
     else: seed_label = seed_ref
     seed_sha = resolve_commit(repo, seed_ref)
@@ -1373,20 +1509,7 @@ def _cmd_open(args: Any, repo: Repo) -> int:
     git_dir_abs = root_abs.rstrip("/") + "/" + cfg.repo_key + ".git"
     url = git_url(machine, git_dir_abs)
     refspecs = ["%s:refs/heads/%s" % (seed_sha, base), "%s:refs/remotes/origin/%s" % (seed_sha, base)]
-    push_argv = ["git", "-C", repo.toplevel, "push", url] + refspecs
-    try:
-        push = run_local(push_argv, env=git_ssh_env(), timeout=300.0)
-    except RemotreeError as exc:
-        if exc.gate == "local tools": raise
-        raise
-    except subprocess.TimeoutExpired:
-        raise RemotreeError("git push of base '%s' timed out" % base, hint="check the connection to machine '%s' and retry" % machine.id, gate="base update")
-    push_output = (push.stdout or "") + (push.stderr or "")
-    if push.returncode != 0:
-        detail = _first_line(_redact(machine, push.stderr or push.stdout)) or "push rejected"
-        lower = push_output.lower()
-        if "non-fast-forward" in lower or "fetch first" in lower or "rejected" in lower or "failed to push" in lower: raise RemotreeError( "base update rejected on machine '%s': refs/heads/%s is not a fast-forward of local %s (%s)" % (machine.id, base, seed_label, detail), hint="open never force-pushes; reconcile base '%s' yourself (e.g. `remotree bring`, merge locally) " "or open with a different --base" % base, gate="base update", )
-        raise RemotreeError( "could not push base '%s' to machine '%s': %s" % (base, machine.id, detail), hint="check that git and ssh work on the remote (run `remotree status`) and that ~/.remotree is writable", gate="base update", )
+    push_output = _push_base(repo, url, refspecs, machine, base, seed_label, seed_sha)
     up_to_date = "everything up-to-date" in push_output.lower()
     wt_recs = remote_records(machine, open_worktree_script(cfg, branch, base), timeout=180.0, gate="open")
     wt_status = first(wt_recs, "status") or "existing"
@@ -1410,13 +1533,8 @@ def _infer_branch_name(repo: Repo, ref: str) -> Optional[str]:
 def _enter_session_cmd(agent_cmd: Optional[str]) -> str:
     if agent_cmd is None: return "exec bash -l"
     return "exec bash -lc " + shlex.quote(agent_cmd)
-def _alias_ready(cfg: Config, machine: Machine) -> bool:
-    values, error = ssh_g(machine.id)
-    if error or values is None: return False
-    return (values.get("hostname", "").casefold() == machine.host.casefold() and values.get("user", "") == machine.user)
-def _attach_command(machine: Machine, session: str, alias_ready: bool) -> str:
-    target = machine.id if alias_ready else machine.address
-    return "ssh -t %s %s" % (target, shlex.quote("tmux attach -t =" + session))
+def _attach_command(machine: Machine, session: str) -> str:
+    return "ssh -t %s %s" % (machine.id, shlex.quote("tmux attach -t =" + session))
 def _cmd_enter(args: Any, repo: Repo) -> int:
     if args.shell and args.agent is not None: raise UsageError("pass either --shell or --agent, not both", hint="choose one: `remotree enter --shell` or `remotree enter --agent <cmd>`")
     cfg = load_config(repo)
@@ -1430,7 +1548,7 @@ def _cmd_enter(args: Any, repo: Repo) -> int:
         agent_cmd = args.agent.strip()
         if not agent_cmd: raise UsageError("--agent needs a command", hint="pass e.g. `--agent claude` or use `--shell`")
     else: agent_cmd = cfg.agent
-    sel = select_machine(cfg, active, args.machine)
+    sel = select_machine(cfg, active, args.machine, allow_active_fallback=False)
     machine = sel.machine
     session = session_name(cfg.repo_key, machine.id, branch)
     script = enter_script(cfg, machine.id, branch, session, _enter_session_cmd(agent_cmd), int(round(cfg.min_free_gb * 1048576)))
@@ -1446,25 +1564,28 @@ def _cmd_enter(args: Any, repo: Repo) -> int:
         out_line("branch: %s" % branch)
         out_line("attaching to tmux session %s (detach with Ctrl-b d)" % session)
         sys.stdout.flush()
-        attach_argv = ["ssh", "-t"] + SSH_OPTIONS + [machine.address, "tmux attach -t =" + session]
+        attach_argv = ["ssh", "-t"] + SSH_OPTIONS + [machine_target(machine), "tmux attach -t =" + session]
         try:
             proc = subprocess.run(attach_argv)
         except FileNotFoundError:
             raise RemotreeError("`ssh` was not found on PATH", hint="install an OpenSSH client and retry", gate="ssh")
         if proc.returncode != 0: err_line("remotree: attach exited with code %d; run `remotree enter --print` to copy the exact attach command" % proc.returncode)
         return int(proc.returncode)
-    alias_ok = _alias_ready(cfg, machine)
-    cmd = _attach_command(machine, session, alias_ok)
+    alias_ok = machine_target(machine) == machine.id
+    cmd = _attach_command(machine, session)
     created = first(recs, "created") == "1"
     out_line("machine: %s (source: %s)" % (machine.id, sel.source))
     out_line("branch: %s" % branch)
     out_line("worktree: %s" % (first(recs, "worktree") or worktree_display(cfg, branch)))
     out_line("session: %s (%s)" % (session, "created" if created else "already existed"))
     out_line("attach: %s" % cmd)
-    out_line("next: copy the attach command, or run `remotree enter` in a terminal%s" % ( "" if alias_ok else " (run `remotree setup --apply` to enable the ssh %s alias)" % machine.id))
+    if alias_ok:
+        out_line("next: copy the attach command, or run `remotree enter` in a terminal")
+    else:
+        out_line("next: run `remotree setup --apply` first so the ssh %s alias resolves, then copy the attach command (the address stays in .env and is not printed here)" % machine.id)
     return 0
 def _stream_run(argv: Sequence[str], script: str, machine: Machine, timeout: Optional[float]) -> int:
-    full_argv = ["ssh"] + SSH_OPTIONS + [machine.address, "bash", "-s"]
+    full_argv = ["ssh"] + SSH_OPTIONS + [machine_target(machine), "bash", "-s"]
     try:
         proc = subprocess.Popen(full_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
     except FileNotFoundError:
@@ -1483,6 +1604,7 @@ def _stream_run(argv: Sequence[str], script: str, machine: Machine, timeout: Opt
     fd = proc.stdout.fileno()
     deadline = time.monotonic() + timeout if timeout else None
     timed_out = False
+    interrupted = False
     out_stream = getattr(sys.stdout, "buffer", None)
     try:
         while True:
@@ -1506,16 +1628,18 @@ def _stream_run(argv: Sequence[str], script: str, machine: Machine, timeout: Opt
             else:
                 sys.stdout.write(chunk.decode("utf-8", "replace"))
                 sys.stdout.flush()
+    except KeyboardInterrupt:
+        interrupted = True
     finally:
         if timed_out: _kill_group(proc)
         try:
             proc.stdout.close()
         except OSError:
             pass
-    if timed_out:
+    if timed_out or interrupted:
         _kill_group(proc)
         try:
-            proc.wait(timeout=5)
+            proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
             _kill_group(proc, force=True)
             try:
@@ -1523,6 +1647,10 @@ def _stream_run(argv: Sequence[str], script: str, machine: Machine, timeout: Opt
             except subprocess.TimeoutExpired:
                 pass
         writer.join(timeout=1)
+        if interrupted:
+            err_line("%s: interrupted; killed the local ssh process group (the remote command may still be running)" % PROG)
+            err_line("next: check the remote (for example with `remotree enter`); no remote work was rolled back")
+            return 130
         err_line("%s: error: [run] command timed out after %ss; the remote process may still be running" % (PROG, _format_gb(timeout or 0)))
         err_line("next: check the remote (e.g. `remotree enter`) or rerun with a longer --timeout")
         return 1
@@ -1544,22 +1672,32 @@ def _cmd_run(args: Any, repo: Repo) -> int:
     else: raise UsageError("no active workspace and no branch given", hint="run `remotree open <branch>` first, or pass a branch: `remotree run <branch> -- <argv>`", gate="workspace")
     if not args.argv: raise UsageError("run needs a command after `--`", hint="for example: `remotree run -- pnpm test`", gate="run")
     if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0): raise UsageError("--timeout must be a positive number of seconds", hint="for example: `--timeout 30`")
-    sel = select_machine(cfg, active, args.machine)
+    sel = select_machine(cfg, active, args.machine, allow_active_fallback=False)
     machine = sel.machine
     err_line("machine: %s (source: %s)" % (machine.id, sel.source))
     sys.stderr.flush()
     script = run_script(cfg, machine.id, branch, args.argv, int(round(cfg.min_free_gb * 1048576)))
     return _stream_run(args.argv, script, machine, args.timeout)
-def _git_fetch_error_is_non_ff(text: str) -> bool:
-    lower = text.lower()
-    return "non-fast-forward" in lower or "[rejected]" in lower or "fetch first" in lower or "rejected" in lower
+def _git_non_ff_error(text: str) -> bool:
+    lower = (text or "").lower()
+    if "non-fast-forward" in lower or "fetch first" in lower: return True
+    if "[remote rejected]" in lower or "hook declined" in lower or "pre-receive hook" in lower: return False
+    return "[rejected]" in lower
+def _git_error_detail(machine: Machine, text: Optional[str]) -> str:
+    redacted = _redact(machine, text or "")
+    lines = [line.strip() for line in redacted.splitlines() if line.strip()]
+    for line in lines:
+        if "[remote rejected]" in line or "[rejected]" in line or "hook declined" in line: return line
+    for line in lines:
+        if line.startswith(("fatal:", "error:", "remote:", "!")) or "rejected" in line.lower() or "couldn't find" in line.lower(): return line
+    return lines[0] if lines else ""
 def _cmd_send(args: Any, repo: Repo) -> int:
     cfg = load_config(repo)
     _print_config_warnings(cfg)
     active = read_active(repo)
     if not active: raise UsageError("no active workspace to send to", hint="run `remotree open <branch>` first, then `remotree send`", gate="workspace")
     branch = active["branch"]
-    sel = select_machine(cfg, active, args.machine)
+    sel = select_machine(cfg, active, args.machine, allow_active_fallback=False)
     machine = sel.machine
     if args.ref:
         ref = args.ref
@@ -1590,9 +1728,9 @@ def _cmd_send(args: Any, repo: Repo) -> int:
         raise RemotreeError("git push to machine '%s' timed out" % machine.id, hint="check the connection (`remotree status`) and retry; the worktree was not changed", gate="send")
     push_output = (push.stdout or "") + (push.stderr or "")
     if push.returncode != 0:
-        detail = _first_line(_redact(machine, push.stderr or push.stdout)) or "push rejected"
-        if _git_fetch_error_is_non_ff(push_output): raise RemotreeError( "push to %s on machine '%s' was rejected: not a fast-forward of the existing remote ref (%s)" % (dest, machine.id, detail), hint="run `remotree bring` to review the remote commits, reconcile (merge/rebase) locally, then " "`remotree send` again; nothing was forced and the remote worktree was not changed", gate="send", )
-        raise RemotreeError( "could not push %s to machine '%s': %s" % (dest, machine.id, detail), hint="check that SSH and git work on the remote (`remotree status`) and retry; nothing was forced", gate="send", )
+        detail = _git_error_detail(machine, push.stderr or push.stdout) or "push rejected"
+        if _git_non_ff_error(push_output): raise RemotreeError( "push to %s on machine '%s' was rejected: not a fast-forward of the existing remote ref (%s)" % (dest, machine.id, detail), hint="run `remotree bring` to review the remote commits, reconcile (merge/rebase) locally, then " "`remotree send` again; nothing was forced and the remote worktree was not changed", gate="send", )
+        raise RemotreeError( "could not push %s to machine '%s': %s" % (dest, machine.id, detail), hint="the remote rejected the push (for example a hook or permission rule); check the message above and retry; nothing was forced and the remote worktree was not changed", gate="send", )
     proc, merge_recs = ssh_exec(machine, send_merge_script(cfg, branch), timeout=180.0, gate="send")
     merge_status = first(merge_recs, "status") or "unknown"
     old_sha = first(merge_recs, "old") or ""
@@ -1622,7 +1760,7 @@ def _cmd_bring(args: Any, repo: Repo) -> int:
     if args.branch: branch = validate_branch(repo, args.branch)
     elif active: branch = active["branch"]
     else: raise UsageError("no active workspace and no branch given", hint="run `remotree open <branch>` first, or pass a branch: `remotree bring <branch>`", gate="workspace")
-    sel = select_machine(cfg, active, args.machine)
+    sel = select_machine(cfg, active, args.machine, allow_active_fallback=False)
     machine = sel.machine
     remote_home_abs = remote_home(machine)
     root_abs = expand_root_abs(cfg.root_raw, remote_home_abs)
@@ -1630,7 +1768,7 @@ def _cmd_bring(args: Any, repo: Repo) -> int:
     url = git_url(machine, git_dir_abs)
     dest = "refs/remotes/%s/%s/%s" % (GIT_REFS_NAMESPACE, machine.id, branch)
     old = resolve_commit(repo, dest)
-    fetch_argv = ["git", "-C", repo.toplevel, "fetch", url, "refs/heads/%s:%s" % (branch, dest)]
+    fetch_argv = ["git", "-C", repo.toplevel, "fetch", "--no-tags", url, "refs/heads/%s:%s" % (branch, dest)]
     try:
         fetch = run_local(fetch_argv, env=git_ssh_env(), timeout=300.0)
     except RemotreeError:
@@ -1640,9 +1778,9 @@ def _cmd_bring(args: Any, repo: Repo) -> int:
     fetch_output = (fetch.stdout or "") + (fetch.stderr or "")
     if fetch.returncode != 0:
         lower = fetch_output.lower()
-        detail = _first_line(_redact(machine, fetch.stderr or fetch.stdout)) or "fetch failed"
+        detail = _git_error_detail(machine, fetch.stderr or fetch.stdout) or "fetch failed"
         if "couldn't find remote ref" in lower or "no such remote ref" in lower or "could not find remote ref" in lower: raise RemotreeError( "remote branch '%s' does not exist on machine '%s'" % (branch, machine.id), hint="check the branch name (`remotree status`) or open the workspace first; nothing local changed", gate="bring", )
-        if _git_fetch_error_is_non_ff(fetch_output): raise RemotreeError( "local review ref %s would need a non-fast-forward update (remote branch '%s' history was rewritten)" % (dest, branch), hint="inspect with `git log --oneline %s`; move or delete that review ref yourself " "(e.g. `git update-ref -d %s`) and retry; remotree never force-fetches and no local branch was touched" % (dest, dest), gate="bring", )
+        if _git_non_ff_error(fetch_output): raise RemotreeError( "local review ref %s would need a non-fast-forward update (remote branch '%s' history was rewritten)" % (dest, branch), hint="inspect with `git log --oneline %s`; move or delete that review ref yourself " "(e.g. `git update-ref -d %s`) and retry; remotree never force-fetches and no local branch was touched" % (dest, dest), gate="bring", )
         raise RemotreeError( "could not fetch branch '%s' from machine '%s': %s" % (branch, machine.id, detail), hint="check that the remote bare repo and branch exist (`remotree status`) and that SSH works; nothing local changed", gate="bring", )
     new = resolve_commit(repo, dest)
     if not new: raise RemotreeError("fetch reported success but %s does not resolve" % dest, hint="inspect the local repo refs and retry", gate="bring")
@@ -1662,8 +1800,18 @@ def _cmd_close(args: Any, repo: Repo) -> int:
     except RemotreeError as exc:
         try:
             os.unlink(state_path(repo))
-        except OSError:
+        except FileNotFoundError:
             pass
+        except OSError as unlink_exc:
+            out_line("closed: active state was unreadable and could NOT be removed (%s): %s" % (state_file, unlink_exc.strerror or unlink_exc))
+            out_line("warning: %s" % exc.message)
+            out_line("next: fix permissions or remove that file yourself, then rerun `remotree close`; nothing else was changed")
+            return 1
+        if os.path.exists(state_path(repo)):
+            out_line("closed: active state was unreadable and could NOT be removed (%s)" % state_file)
+            out_line("warning: %s" % exc.message)
+            out_line("next: remove that file yourself, then rerun `remotree close`; nothing else was changed")
+            return 1
         out_line("closed: active state was unreadable and was removed (%s)" % state_file)
         out_line("warning: %s" % exc.message)
         out_line("next: selection returns to default/auto; worktree, branch and remote repo were left in place")
@@ -1713,6 +1861,7 @@ class CleanupPlan:
     skip_notes: List[str] = field(default_factory=list)
     repo_exists: bool = False
     repo_bare: bool = False
+    repo_managed: bool = False
     repo_path: str = ""
     repo_base: Optional[str] = None
     remove_repo: bool = False
@@ -1725,6 +1874,7 @@ def _cleanup_plan(cfg: Config, machine: Machine, active: Optional[Dict[str, Any]
     plan = CleanupPlan( repo_path=first(recs, "git_dir") or "", repo_base=first(recs, "repo_base") or None, remove_repo=remove_repo, state_display=state_display(cfg.repo), root_display=first(recs, "root") or cfg.root_raw, )
     plan.repo_exists = first(recs, "repo_exists") == "1"
     plan.repo_bare = first(recs, "repo_bare") == "1"
+    plan.repo_managed = first(recs, "repo_managed") == "1"
     plan.tree_symlink = first(recs, "tree_symlink") == "1"
     root_symlink = first(recs, "root_symlink") == "1"
     git_symlink = first(recs, "git_dir_symlink") == "1"
@@ -1732,11 +1882,14 @@ def _cleanup_plan(cfg: Config, machine: Machine, active: Optional[Dict[str, Any]
     if plan.tree_symlink: plan.blockers.append("a worktree directory under the remote root is a symlink; cleanup refuses symlinks")
     if git_symlink: plan.blockers.append("remote repo path %s is a symlink; cleanup refuses symlinks" % plan.repo_path)
     if plan.repo_exists and not plan.repo_bare and not git_symlink: plan.blockers.append("remote path %s exists but is not a bare git repo; refusing to touch it" % plan.repo_path)
+    if plan.repo_bare and not plan.repo_managed: plan.blockers.append("remote path %s is not managed by remotree (missing remotree.managed); refusing to touch it" % plan.repo_path)
     worktrees: List[Dict[str, Any]] = []
     for value in all_of(recs, "worktree"):
         parts = value.split(SEP)
         if len(parts) < 8 or ",bare," in parts[2]: continue
-        worktrees.append({ "path": parts[0], "branch": parts[1] or None, "flags": parts[2], "dirty": int(parts[3]) if parts[3].isdigit() else 0, "in_progress": parts[4] or None, "inroot": parts[5] == "1", "rel": parts[6], "link": parts[7] == "1", })
+        dc_raw = parts[3]; ip_raw = parts[4]; ig_raw = parts[8] if len(parts) > 8 else "0"
+        broken = (not dc_raw.isdigit()) or (not ig_raw.isdigit()) or ip_raw == "error"
+        worktrees.append({ "path": parts[0], "branch": parts[1] or None, "flags": parts[2], "dirty": int(dc_raw) if dc_raw.isdigit() else 0, "in_progress": None if ip_raw in ("", "error") else ip_raw, "ignored": int(ig_raw) if ig_raw.isdigit() else 0, "broken": broken, "inroot": parts[5] == "1", "rel": parts[6], "link": parts[7] == "1", })
     branches = all_of(recs, "branch")
     sessions_present = set(all_of(recs, "session"))
     tmux_ok = first(recs, "tmux_ok") == "1"
@@ -1781,30 +1934,40 @@ def _cleanup_plan(cfg: Config, machine: Machine, active: Optional[Dict[str, Any]
         for wt in remaining: plan.blockers.append("worktree %s remains and is not tool-owned; refusing --remove-repo while it exists" % wt["path"])
     if active and active.get("machine") == machine.id and (branch is None or active.get("branch") == branch): plan.active_removed = True
     for wt in plan.targets:
-        if wt["state"] == "dirty": plan.warnings.append("--discard-dirty: uncommitted work in %s will be lost" % wt["path"])
+        if wt["state"] == "dirty":
+            if wt.get("dirty"): plan.warnings.append("--discard-dirty: uncommitted work in %s will be lost" % wt["path"])
+            if wt.get("ignored"): plan.warnings.append("--discard-dirty: %d ignored entries in %s will be removed" % (wt["ignored"], wt["path"]))
     return plan, recs
 def _cleanup_add_target(plan: CleanupPlan, wt: Dict[str, Any], discard_dirty: bool) -> None:
     flags = wt["flags"]
     locked = ",locked," in flags
     missing = ",prunable," in flags or False
     dirty = wt["dirty"] > 0 or bool(wt["in_progress"])
+    ignored = int(wt.get("ignored") or 0)
     if locked:
         plan.blockers.append("worktree %s is locked; unlock it manually (git worktree unlock) before cleanup" % wt["path"])
         return
     if wt["branch"] is None:
         plan.blockers.append("worktree %s is detached; refusing to remove it" % wt["path"])
         return
+    if wt.get("broken"):
+        plan.blockers.append("worktree %s is broken (git cannot read its state); repair it (git worktree repair) or inspect/remove it manually" % wt["path"])
+        return
     if missing:
-        plan.targets.append({"branch": wt["branch"], "path": wt["path"], "state": "missing"})
+        plan.targets.append({"branch": wt["branch"], "path": wt["path"], "state": "missing", "dirty": False, "ignored": 0})
         return
-    if dirty:
-        if discard_dirty: plan.targets.append({"branch": wt["branch"], "path": wt["path"], "state": "dirty"})
+    if dirty or ignored:
+        if discard_dirty:
+            plan.targets.append({"branch": wt["branch"], "path": wt["path"], "state": "dirty", "dirty": dirty, "ignored": ignored})
         else:
-            if wt["in_progress"]: reason = "in progress (%s)" % wt["in_progress"]
-            else: reason = "dirty (%d uncommitted entries)" % wt["dirty"]
-            plan.blockers.append( "worktree %s is %s; commit or stash the work, or pass --discard-dirty with --apply (uncommitted work is lost)" % (wt["path"], reason))
+            if dirty:
+                if wt["in_progress"]: reason = "in progress (%s)" % wt["in_progress"]
+                else: reason = "dirty (%d uncommitted entries)" % wt["dirty"]
+                plan.blockers.append( "worktree %s is %s; commit or stash the work, or pass --discard-dirty with --apply (uncommitted work is lost)" % (wt["path"], reason))
+            if ignored:
+                plan.blockers.append("worktree %s has %d ignored entries (for example .env or caches) that cleanup would delete; move them out of the worktree, or pass --discard-dirty with --apply (ignored work is lost)" % (wt["path"], ignored))
         return
-    plan.targets.append({"branch": wt["branch"], "path": wt["path"], "state": "clean"})
+    plan.targets.append({"branch": wt["branch"], "path": wt["path"], "state": "clean", "dirty": False, "ignored": 0})
 def _cleanup_next_step(machine: Machine, branch: Optional[str], remove_repo: bool) -> str:
     parts = ["remotree cleanup"]
     if branch: parts.append(branch)
@@ -1835,13 +1998,17 @@ def _cmd_cleanup(args: Any, repo: Repo) -> int:
     _print_config_warnings(cfg, "stdout")
     out_line("repo: %s (root %s)" % (cfg.repo_key, plan.root_display))
     if not plan.repo_exists and branch is None: out_line("remote repo: missing (%s)" % plan.repo_path)
-    elif plan.repo_bare: out_line("remote repo: %s (bare, base %s)" % (plan.repo_path, plan.repo_base or "unset"))
+    elif plan.repo_bare and plan.repo_managed: out_line("remote repo: %s (bare, managed, base %s)" % (plan.repo_path, plan.repo_base or "unset"))
+    elif plan.repo_bare: out_line("remote repo: %s (bare, NOT managed by remotree)" % plan.repo_path)
     else: out_line("remote repo: %s (not a bare repo)" % plan.repo_path)
     for note in plan.skip_notes: out_line("note: %s" % note)
     plan_lines: List[str] = []
     for wt in plan.targets:
         if wt["state"] == "missing": plan_lines.append("prune stale worktree registration %s (branch %s)" % (wt["path"], wt["branch"]))
-        elif wt["state"] == "dirty": plan_lines.append("force-remove dirty worktree %s (branch %s; uncommitted work is lost)" % (wt["path"], wt["branch"]))
+        elif wt["state"] == "dirty":
+            detail = "; uncommitted work is lost" if wt.get("dirty") else "; ignored work is lost"
+            if wt.get("ignored"): detail += "; %d ignored entries removed" % wt["ignored"]
+            plan_lines.append("force-remove dirty worktree %s (branch %s%s)" % (wt["path"], wt["branch"], detail))
         else: plan_lines.append("remove worktree %s (branch %s)" % (wt["path"], wt["branch"]))
     for session in plan.sessions: plan_lines.append("kill tmux session %s (only that exact session)" % session)
     if plan.targets:
@@ -1871,6 +2038,8 @@ def _cmd_cleanup(args: Any, repo: Repo) -> int:
         if plan.active_removed:
             removed = clear_active(repo)
             out_line("local state: %s" % ("removed (%s)" % plan.state_display if removed else "already absent"))
+        elif active: out_line("local state: kept (%s; active workspace is %s on %s)" % (plan.state_display, active["branch"], active["machine"]))
+        else: out_line("local state: no active state (%s)" % plan.state_display)
         out_line("next: selection returns to default/auto when a workspace is closed; nothing was changed")
         return 0
     target_branches = [wt["branch"] for wt in plan.targets]
@@ -1894,7 +2063,9 @@ def _cmd_cleanup(args: Any, repo: Repo) -> int:
         if wt["state"] == "missing": out_line("pruned: stale registration for %s" % wt["path"])
         else:
             out_line("removed worktree: %s (branch %s)" % (wt["path"], wt["branch"]))
-            if wt["state"] == "dirty": out_line("discarded: uncommitted work in %s was lost" % wt["path"])
+            if wt["state"] == "dirty":
+                if wt.get("dirty"): out_line("discarded: uncommitted work in %s was lost" % wt["path"])
+                if wt.get("ignored"): out_line("discarded: %d ignored entries in %s were lost" % (wt["ignored"], wt["path"]))
     for name in all_of(recs, "session_killed"): out_line("killed session: %s" % name)
     for name in all_of(recs, "session_absent"): out_line("session already gone: %s" % name)
     for gone in all_of(recs, "dir_removed"): out_line("removed empty directory: %s" % gone)
@@ -1907,7 +2078,8 @@ def _cmd_cleanup(args: Any, repo: Repo) -> int:
         except RemotreeError:
             raise
         out_line("local state: %s" % ("removed (%s)" % plan.state_display if removed else "already absent"))
-    else: out_line("local state: kept (%s%s)" % ( plan.state_display, "" if not active else "; active workspace is %s on %s" % (active["branch"], active["machine"])))
+    elif active: out_line("local state: kept (%s; active workspace is %s on %s)" % (plan.state_display, active["branch"], active["machine"]))
+    else: out_line("local state: no active state (%s)" % plan.state_display)
     out_line("next: nothing else was touched; rerunning cleanup is safe")
     return 0
 # --- CLI ---

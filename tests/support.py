@@ -52,7 +52,7 @@ def write_wrapper(directory, name, target, python):
 
 
 class Harness:
-    def __init__(self, repo_name="demo", env=None, remote_home_name="remote home@box"):
+    def __init__(self, repo_name="demo", env=None, remote_home_name="remote home@box", symlink_remote_home=False):
         self.repo_name = repo_name
         self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="remotree-test-"))
         self.main = os.path.join(self.tmp, repo_name)
@@ -63,6 +63,13 @@ class Harness:
             os.makedirs(path, exist_ok=True)
         write_wrapper(self.bin_dir, "ssh", FAKE_SSH, sys.executable)
         write_wrapper(self.bin_dir, "tmux", FAKE_TMUX, sys.executable)
+        fake_remote_home = self.remote_home
+        if symlink_remote_home:
+            # The remote "HOME" is reached through a symlinked ancestor; remotree must
+            # canonicalize it, while helpers/assertions keep using the real path.
+            self.remote_home_link = os.path.join(self.tmp, "remote-home-link")
+            os.symlink(self.remote_home, self.remote_home_link)
+            fake_remote_home = self.remote_home_link
         self.ssh_log_path = os.path.join(self.tmp, "ssh.log")
         self.tmux_log_path = os.path.join(self.tmp, "tmux.log")
         self.tmux_state_path = os.path.join(self.tmp, "tmux-state.json")
@@ -77,7 +84,7 @@ class Harness:
             "FAKE_SSH_LOG": self.ssh_log_path,
             "FAKE_TMUX_LOG": self.tmux_log_path,
             "FAKE_TMUX_STATE": self.tmux_state_path,
-            "FAKE_REMOTE_HOME": self.remote_home,
+            "FAKE_REMOTE_HOME": fake_remote_home,
         })
         for key in ("GIT_DIR", "GIT_WORK_TREE", "FAKE_UNREACHABLE", "FAKE_REMOTE_HOMES"):
             self.env.pop(key, None)

@@ -94,6 +94,22 @@ def _host_matches(patterns, name):
     return positive
 
 
+def _config_tokens(line):
+    try:
+        tokens = shlex.split(line, comments=True)
+    except ValueError:
+        tokens = line.split()
+    if not tokens:
+        return []
+    first = tokens[0]
+    if "=" in first and not first.startswith("="):
+        key, value = first.split("=", 1)
+        tokens = ([key, value] if value else [key]) + tokens[1:]
+    elif len(tokens) >= 2 and tokens[1] == "=":
+        tokens = [tokens[0]] + tokens[2:]
+    return tokens
+
+
 def _include_paths(token, home):
     text = token.strip().strip('"')
     if not text:
@@ -115,6 +131,9 @@ def _resolve_config(target):
     home = os.environ.get("HOME", os.path.expanduser("~"))
     hostname = [None]
     user = [None]
+    port = [None]
+    proxyjump = [None]
+    proxycommand = [None]
 
     def parse(path, depth):
         if depth > 8:
@@ -130,10 +149,7 @@ def _resolve_config(target):
             stripped = raw.strip()
             if not stripped or stripped.startswith("#"):
                 continue
-            try:
-                tokens = shlex.split(stripped, comments=True)
-            except ValueError:
-                tokens = stripped.split()
+            tokens = _config_tokens(stripped)
             if not tokens:
                 continue
             keyword = tokens[0].lower()
@@ -156,9 +172,15 @@ def _resolve_config(target):
                 hostname[0] = tokens[1]
             elif keyword == "user" and user[0] is None:
                 user[0] = tokens[1]
+            elif keyword == "port" and port[0] is None:
+                port[0] = tokens[1]
+            elif keyword == "proxyjump" and proxyjump[0] is None:
+                proxyjump[0] = tokens[1]
+            elif keyword == "proxycommand" and proxycommand[0] is None:
+                proxycommand[0] = tokens[1]
 
     parse(os.path.join(home, ".ssh", "config"), 0)
-    return hostname[0] or target, user[0] or _local_user()
+    return hostname[0] or target, user[0] or _local_user(), port[0], proxyjump[0], proxycommand[0]
 
 
 def _remote_home_for(target, host):
@@ -183,8 +205,12 @@ def main(argv):
     host = target.split("@", 1)[-1]
     if config_only:
         _log({"kind": "config", "argv": argv, "target": target})
-        hostname, user = _resolve_config(target)
-        sys.stdout.write("hostname %s\nuser %s\n" % (hostname, user))
+        hostname, user, port, proxyjump, proxycommand = _resolve_config(target)
+        sys.stdout.write("hostname %s\nuser %s\nport %s\n" % (hostname, user, port or "22"))
+        if proxyjump is not None:
+            sys.stdout.write("proxyjump %s\n" % proxyjump)
+        if proxycommand is not None:
+            sys.stdout.write("proxycommand %s\n" % proxycommand)
         return 0
     unreachable = [token for token in os.environ.get("FAKE_UNREACHABLE", "").split(",") if token]
     if any(token in (target, host, host.split(".")[0]) for token in unreachable):

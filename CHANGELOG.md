@@ -57,6 +57,23 @@ remote-machine smoke actually used, plus refs-only `bring`.
 - Docs: [README](README.md), [design](docs/design.md), [alternatives](docs/alternatives.md),
   [contributing](CONTRIBUTING.md), [security](SECURITY.md).
 
+### Hardening
+
+- Remote root/home paths are canonicalized; `run` enforces the same root, symlink, worktree and
+  ownership guards as `enter`; a broken worktree fails closed instead of being misreported as
+  divergence.
+- `open` refuses a workspace on the base branch, pushes both base refs atomically (with an
+  ordered fallback that reports partial state), and marks its bare repo `remotree.managed=true`;
+  unmanaged bare repos are never adopted or removed.
+- `cleanup` counts ignored entries (`.env`, build caches) as unbacked work and blocks unless
+  `--discard-dirty --apply`; it prunes empty nested branch directories.
+- Transport prefers the generated `Host <id>` alias when it resolves to the expected host/user,
+  so `Port`, `ProxyJump` and `ProxyCommand` in a matching user block apply; generic `Host *`
+  defaults no longer cause setup conflicts. `setup` accepts `Keyword=value` syntax.
+- `bring` uses `--no-tags`; `--from refs/heads/foo/bar` records base `foo/bar`; remote hook
+  rejections are reported as rejections rather than non-fast-forwards; SSH timeouts are no
+  longer reported as a missing `ssh`; Ctrl-C during `run` kills the local ssh group (exit 130).
+
 ### Known limitations
 
 - Not a git mirror: no merge, rebase, stash, backup refs, submodule sync or automatic cleanup.
